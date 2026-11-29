@@ -1,12 +1,14 @@
 {
   "webhookUrl": "",
+  "routes": [],
   "watchChats": [],
   "intervalSeconds": 60,
   "larkCliEntry": "",
   "larkProfile": "",
   "maxTrackedTopics": 30,
   "_说明": {
-    "webhookUrl": "Orca 自动化提供的 webhook URL。留空时手动运行只预览。",
+    "webhookUrl": "Orca 自动化提供的 webhook URL。填写后作为接收全部事件的 default 路由。",
+    "routes": "多个 Bot 的路由列表，见 README 的「多个 Bot」一节。每条路由填写 name 和 webhookUrl，可选 types 和 chats。列表和顶层地址均留空时，手动运行只预览。",
     "watchChats": "要监听的飞书群聊编号。空数组表示跳过指定群监听。",
     "intervalSeconds": "轮询间隔，单位为秒。可填 5 至 3600 的整数。",
     "larkCliEntry": "lark-cli 的 JavaScript 入口（scripts/run.js）。留空时自动查找。",

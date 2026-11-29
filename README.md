@@ -1,6 +1,6 @@
 # Lark Orca Bridge · 飞书 → Orca 小桥
 
-Lark Orca Bridge runs locally and works with both Feishu and Lark. It wakes an Orca bot when someone mentions you, sends you a direct message, posts in a group you watch, or replies to a thread that previously mentioned you. It sends only identifiers and navigation metadata to Orca through a webhook. The bot reads message text on your machine.
+Lark Orca Bridge runs locally and works with both Feishu and Lark. It wakes an Orca bot when someone mentions you, sends you a direct message, posts in a group you watch, or replies to a thread that previously mentioned you, and can route events to multiple Orca bots by type and chat. It sends only identifiers and navigation metadata to Orca through a webhook. The bot reads message text on your machine.
 
 小桥用你的飞书或 Lark 用户身份轮询消息，覆盖群聊或话题中点名 `@你`、收到的私聊、指定群聊的新消息，以及曾经 `@你` 的话题的新回复。小桥只读飞书，不发消息、评论或表情。正文留在本机，Webhook 只携带编号、时间、计数和定位链接。
 
@@ -28,11 +28,39 @@ lark-cli auth status --json
 1. 在 Orca 中选择要唤醒的 bot，为它创建 webhook 自动化，将下方的提示词粘贴进去，然后从自动化卡片复制 webhook URL。让 bot 在安装了 `lark-cli` 且能读取同一用户配置的机器上运行。
 2. 在仓库根目录将 `config.example.json` 复制为 `config.local.json`。Windows PowerShell 用 `Copy-Item config.example.json config.local.json`，macOS 或 Linux 用 `cp config.example.json config.local.json`。
 3. 把复制的 URL 填入 `webhookUrl`。如需监听整个群聊，将用户身份能读取的群聊编号填入 `watchChats`。示例 JSON 的 `_说明` 可随文件复制，程序会忽略它。
-4. 从仓库根目录运行 `node cli.mjs status`。看到「Webhook 已配置」与有效的本地飞书登录后，运行 `node cli.mjs run` 开始轮询。首轮建立游标，随后有新事件时才会唤醒 bot。
+4. 从仓库根目录运行 `node cli.mjs status`。看到「路由 default 已配置」，并确认本地飞书登录为「有效」或「可续期」后，运行 `node cli.mjs run` 开始轮询。首轮建立游标，随后有新事件时才会唤醒 bot。
 
-小桥接受 `hooks.orca.dev`、`connector.orca.dev` 和 `connector.onorca.dev` 的 HTTPS 地址。Webhook URL 相当于密码，保存在本地配置或 `ORCA_WEBHOOK_URL` 环境变量中。环境变量优先，`config.local.json` 已被 Git 忽略。
+小桥接受 `hooks.orca.dev`、`connector.orca.dev` 和 `connector.onorca.dev` 的 HTTPS 地址。Webhook URL 相当于密码，保存在已被 Git 忽略的 `config.local.json` 中。也可用 `ORCA_WEBHOOK_URL` 环境变量覆盖 `default` 路由的地址。
 
 默认每 60 秒轮询，可以通过 `intervalSeconds` 调整。程序从 Node 所在目录、`PATH` 和 Windows 的 NVM 安装目录查找 `lark-cli` 的 JavaScript 入口。找不到时，可用 `npm root -g` 查看 npm 的全局包目录，再把其中的 `@larksuite/cli/scripts/run.js` 的完整路径填入 `larkCliEntry`。使用其他用户配置时，把配置名称填入 `larkProfile`，并在 bot 提示词中使用同一配置。
+
+## 多个 Bot
+
+为每个 Bot 创建一个 webhook 自动化，把各自的地址填进对应路由的 `webhookUrl`，再将示例群聊编号换成你的群聊编号。下面的 `alerts` 接收点名、私聊、合并提醒和登录失效提醒，`project` 接收指定群里的点名、群聊更新和话题更新。
+
+```json
+{
+  "watchChats": ["oc_testChat"],
+  "routes": [
+    {
+      "name": "alerts",
+      "webhookUrl": "",
+      "types": ["mentioned", "direct_message", "overflow", "login_expired"]
+    },
+    {
+      "name": "project",
+      "webhookUrl": "",
+      "types": ["mentioned", "chat_update", "thread_update"],
+      "chats": ["oc_testChat"]
+    }
+  ]
+}
+```
+
+- `name` 必须唯一，只用小写字母、数字和连字符。省略 `types` 时接收全部事件类型，省略 `chats` 时接收任意群聊的事件。`login_expired` 等没有 `chat_id` 的事件只按类型匹配。
+- `watchChats` 指定小桥用你的账号查询哪些群聊的新消息。`routes[].chats` 按群聊筛选已查到的事件。同一事件可投递给所有匹配的 Bot。
+- 顶层 `webhookUrl` 会在 `routes` 末尾追加一条接收全部事件的 `default` 路由。升级时，已有的投递记录和配额会迁到 `default`。
+- 重启小桥后，用 `node cli.mjs status` 检查各路由的配置、事件类型、筛选群数、最近送达时间和投递计数。升级前的记录可能没有送达时间。
 
 ## Orca 自动化提示词
 
@@ -60,7 +88,7 @@ mentioned 和 direct_message 各带一个 message_id。overflow 带 count 和 me
 | `node cli.mjs --once --dry-run --since <ISO 8601 时间>` | 从指定时间预览一轮。可用前一条命令输出的临时游标。 |
 | `node cli.mjs --once` | 执行一轮。首次建立游标，之后可投递。未配置 webhook 时只预览。 |
 | `node cli.mjs run` | 前台轮询，按 Ctrl+C 停止。未配置 webhook 时只预览，游标在内存中推进。 |
-| `node cli.mjs status` | 查看 Windows 自启任务、上轮时间、游标、投递计数、监听群和话题，以及登录和 webhook 配置。 |
+| `node cli.mjs status` | 查看 Windows 自启任务、上轮时间、游标、监听群和话题、登录状态，以及各路由的配置和投递状态。 |
 | `npm test` | 用模拟的飞书响应、webhook 和本地临时状态运行测试。 |
 
 Node 22 可能输出内置 SQLite 的 `ExperimentalWarning`。
@@ -93,10 +121,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall-auto
 ## 状态、限速与恢复
 
 - `.bridge/state.sqlite` 保存游标、跟踪话题、登录状态、消息投递记录和配额。`.bridge/runner.sqlite` 用来防止并发运行。`.bridge/bridge.log` 到约 1 MiB 时轮转，保留一份 `bridge.log.1`。Git 忽略整个 `.bridge/`。
-- 每轮查询窗口向前重叠 60 秒，按消息编号去重。搜索结果和游标在同一次事务中落盘，每次发 webhook 前先记为「处理中」并计入配额。HTTP 成功后标为「已送达」。重启后已尝试的事件不会重发，遗留的「处理中」会标为「待确认」，可在 Orca 的自动化调用记录里核对。
-- 每轮最多发起 20 次飞书消息查询。任意滚动一小时最多发起 150 次 webhook 请求，含失败和重试。到达上限时，未尝试的消息保留在队列中，等配额释放后合并投递。
+- 每轮查询窗口向前重叠 60 秒，按消息编号去重。搜索结果、各路由的投递记录和游标在同一次事务中落盘。每次发 webhook 前先记为「处理中」并计入该路由配额，HTTP 成功后标为「已送达」。重启时，遗留的「处理中」会标为「待确认」，可在对应 Bot 的自动化调用记录里核对。
+- 每轮最多发起 20 次飞书消息查询。每条路由在任意滚动一小时内最多发起 150 次 webhook 请求，含失败和重试。到达上限时，未尝试的消息保留在队列中。配额释放后，接收 `overflow` 的路由合并投递点名和私聊，其余路由按原类型逐条投递。
 - 点名、私聊和 `overflow` 遇到 HTTP 429、5xx 或明确未建立连接时，配额允许的情况下最多重试两次。一次请求结果未知时保留记录供核对。服务端报错后的重试可能重复唤醒 bot，提示词按消息编号去重。群和话题的更新每批只尝试一次。
-- `run` 检测到登录失效会暂停查询，在配额允许时尝试一次 `login_expired` 提醒，包括跨进程重启。它每 10 分钟复查。用原 `lark-cli` 用户配置重新登录后会自动恢复轮询。
+- `run` 检测到登录失效会暂停查询，在配额允许时向接收 `login_expired` 的每条路由尝试发送一次提醒。同一次失效跨进程重启也只对每条路由尝试一次。小桥每 10 分钟复查，用原 `lark-cli` 用户配置重新登录后会自动恢复轮询。
 
 ## 已知限制与项目关系
 

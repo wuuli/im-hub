@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createChecker, createWebhook, isoTime } from './bridge.mjs'
 import { createLark, findLarkEntry, isChatId, LarkError } from './lark.mjs'
+import { configureRoutes, EVENT_TYPES } from './routes.mjs'
 import { lockRunner, openState, StateError } from './state.mjs'
 import { DEFAULT_TOPIC_LIMIT } from './watch.mjs'
 
@@ -14,7 +15,6 @@ const logPath = join(stateDirectory, 'bridge.log')
 const maxLogBytes = 1024 * 1024
 const expiredLoginInterval = 10 * 60 * 1000
 const usage = '用法：node cli.mjs --once [--dry-run [--since 时间]] | run | status'
-const connectorHosts = new Set(['connector.orca.dev', 'connector.onorca.dev', 'hooks.orca.dev'])
 const loginLabels = {
   local_ready: '本地登录可用', verified: '搜索已验证', invalid: '登录失效',
   permissions: '只读权限不足', transient: '查询失败', setup: '本机 CLI 不可用', identity: '身份不匹配'
@@ -52,20 +52,19 @@ function readConfiguration() {
   if (!Number.isSafeInteger(topicLimit) || topicLimit < 1) {
     throw new InputError('maxTrackedTopics 必须是正整数。')
   }
-  const address = (process.env.ORCA_WEBHOOK_URL ?? config.webhookUrl ?? '').trim()
-  let webhookUrl
-  if (address) {
-    webhookUrl = URL.parse(address)
-    if (!webhookUrl || webhookUrl.protocol !== 'https:' || !connectorHosts.has(webhookUrl.hostname) ||
-        webhookUrl.port || webhookUrl.username || webhookUrl.password || webhookUrl.search || webhookUrl.hash ||
-        !/^\/hooks\/wh_[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/.test(webhookUrl.pathname)) {
-      throw new InputError('Webhook 配置无效，请填入 Orca 复制的 HTTPS 地址。')
-    }
+  if (config.routes !== undefined && !Array.isArray(config.routes)) {
+    throw new InputError('routes 必须是路由数组。')
   }
   return {
-    webhookUrl, intervalSeconds, watchChats: [...new Set(watchChats)], topicLimit,
+    routes: configureRoutes(config, process.env.ORCA_WEBHOOK_URL),
+    intervalSeconds, watchChats: [...new Set(watchChats)], topicLimit,
     entry: config.larkCliEntry, profile: config.larkProfile
   }
+}
+
+function validateRoutes(routes) {
+  const invalid = routes.find(({ error }) => error)
+  if (invalid) throw new InputError(`Webhook 配置无效（路由 ${invalid.name}）。${invalid.error}`)
 }
 
 function readArgs(args) {
@@ -129,8 +128,16 @@ async function status(state, config, signal) {
   console.log(`跟踪话题 ${topics.length} 个`)
   console.log(`最近 chat_update ${state?.get('lastChatUpdate') ?? '尚无记录'}`)
   console.log(`最近 thread_update ${state?.get('lastThreadUpdate') ?? '尚无记录'}`)
-  const counts = state?.counts() ?? {}
-  for (const [key, label] of Object.entries(countLabels)) console.log(`${label} ${counts[key] ?? 0} 条`)
+  if (!config.routes.length) console.log('Webhook 未配置')
+  for (const { name, types, chats, error } of config.routes) {
+    const counts = state?.counts(name) ?? {}
+    const summary = Object.entries(countLabels).map(([key, label]) => `${label} ${counts[key] ?? 0} 条`)
+    const typeLabel = types === null ? '无效' : (types ?? EVENT_TYPES).join(', ') || '无'
+    const chatLabel = chats === null ? '无效' : chats === undefined ? '不限（0 个筛选群）' : `${chats.length} 个`
+    const lastDelivery = state?.get(`lastDelivery:${name}`) ?? '尚无记录'
+    console.log(`路由 ${name} ${error ? '无效' : '已配置'}，类型 ${typeLabel}，群 ${chatLabel}，最近送达 ${lastDelivery}，${summary.join('，')}`)
+  }
+  validateRoutes(config.routes)
   const last = state?.get('login')
   if (last) console.log(`上次检查 ${last.at} ${loginLabels[last.status]}${last.reason ? `。${last.reason}` : ''}`)
   try {
@@ -170,21 +177,25 @@ async function main(signal) {
   let writable
   try {
     const config = readConfiguration()
-    console.log(`Webhook ${config.webhookUrl ? '已配置' : '未配置'}`)
-    if (scheduled && !config.webhookUrl) throw new InputError('后台任务需要配置 webhook。')
-    writable = command !== 'status' && !dryRun && Boolean(config.webhookUrl)
-    if (!writable && command !== 'status' && !dryRun) console.log('本次仅预览。')
-    state = openState(stateDirectory, writable, writable && !runnerLock)
     if (command === 'status') {
+      state = openState(stateDirectory)
       await status(state, config, signal)
       return
     }
+    validateRoutes(config.routes)
+    console.log(`Webhook ${config.routes.length ? '已配置' : '未配置'}`)
+    if (scheduled && !config.routes.length) throw new InputError('后台任务需要配置 webhook。')
+    writable = !dryRun && config.routes.length > 0
+    if (!writable && command !== 'status' && !dryRun) console.log('本次仅预览。')
+    state = openState(stateDirectory, writable, writable && !runnerLock)
     const log = makeLogger(writable)
     if (scheduled) log('后台任务已启动。')
     const lark = createLark({ entry: findLarkEntry(config.entry), profile: config.profile, signal })
-    const post = writable ? createWebhook(config.webhookUrl, signal) : undefined
+    const routes = writable ? config.routes.map(({ webhookUrl, ...route }) => ({
+      ...route, post: createWebhook(webhookUrl, signal)
+    })) : []
     const checker = createChecker({
-      lark, state, post, signal, log, since, pageLimit: command === '--once' ? 3 : 1,
+      lark, state, routes, signal, log, since, pageLimit: command === '--once' ? 3 : 1,
       watchLogin: command === 'run', watchChats: config.watchChats, topicLimit: config.topicLimit
     })
     checker.start()

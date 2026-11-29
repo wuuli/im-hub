@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { createChecker, createWebhook, toEvent } from './bridge.mjs'
 import { createLark, interpretAuth, LarkError } from './lark.mjs'
@@ -24,9 +25,10 @@ function message(id, time, fields = {}) {
   }
 }
 
-function harness(context) {
+function harness(context, seed) {
   let time = initial
   const directory = mkdtempSync(join(tmpdir(), 'lark-orca-bridge-test-'))
+  seed?.(directory)
   let state = openState(directory, true)
   context.after(() => {
     state?.close()
@@ -73,6 +75,214 @@ function harness(context) {
     }
   }
 }
+
+function captureRoute(name, filters) {
+  const posts = []
+  return {
+    name, ...filters, posts,
+    async post(payload) {
+      posts.push(payload)
+      return { ok: true }
+    }
+  }
+}
+
+test('fans out one search and its watched updates to every matching route', async (context) => {
+  const fake = harness(context)
+  const routes = [captureRoute('one'), captureRoute('two')]
+  const checker = fake.makeChecker({ routes, watchChats: ['oc_testChat'] })
+  await checker.poll()
+  fake.advance()
+  fake.input.mentioned = [message('mention', initial + 1000)]
+  fake.lists.set('oc_testChat', [message('update', initial + 2000, { mentions: [] })])
+  await checker.poll()
+  assert.deepEqual(routes[0].posts, routes[1].posts)
+  assert.deepEqual(routes[0].posts.map(({ type }) => type), ['mentioned', 'chat_update'])
+  assert.equal(fake.searched.length, 2)
+  assert.equal(fake.listed.length, 1)
+  assert.equal(fake.state.get('trackedTopics').length, 1)
+  for (const { name } of routes) {
+    assert.equal(fake.state.counts(name).delivered, 2)
+    assert.equal(fake.state.get(`lastDelivery:${name}`), new Date(initial + 60_000).toISOString())
+  }
+})
+
+test('filters by both event type and chat and logs unmatched events once across overlap', async (context) => {
+  const fake = harness(context)
+  const mentions = captureRoute('mentions', { types: ['mentioned'], chats: ['oc_testChat'] })
+  const privateMessages = captureRoute('private', { types: ['direct_message'] })
+  const checker = fake.makeChecker({ routes: [mentions, privateMessages], watchChats: ['oc_testChat'] })
+  await checker.poll()
+  fake.advance()
+  const time = initial + 1000
+  fake.input.mentioned = [message('wanted', time), message('wrongChat', time, { chat_id: 'oc_testOther' })]
+  fake.input.direct_message = [message('direct', time, { chat_id: 'oc_testOther', mentions: [] })]
+  fake.lists.set('oc_testChat', [message('wrongType', time, { mentions: [] })])
+  await checker.poll()
+  fake.advance()
+  await checker.poll()
+  assert.deepEqual(mentions.posts.map(({ message_id }) => message_id), ['om_testwanted'])
+  assert.deepEqual(privateMessages.posts.map(({ message_id }) => message_id), ['om_testdirect'])
+  assert.deepEqual(fake.logs.filter((line) => line.includes('没有匹配的路由')), [
+    'mentioned om_testwrongChat 没有匹配的路由。',
+    'chat_update om_testwrongType 没有匹配的路由。'
+  ])
+})
+
+test('charges and aggregates hourly overflow separately for each route', async (context) => {
+  const fake = harness(context)
+  const busy = captureRoute('busy')
+  const quiet = captureRoute('quiet')
+  const checker = fake.makeChecker({ routes: [busy, quiet] })
+  await checker.poll()
+  fake.advance()
+  for (let attempt = 0; attempt < 148; attempt += 1) {
+    fake.state.beginAttempt(initial + 60_000, [], 150, false, busy.name)
+  }
+  fake.input.mentioned = Array.from({ length: 3 }, (_, index) => message(`burst${index}`, initial + 1000))
+  await checker.poll()
+  assert.deepEqual(busy.posts.map(({ type }) => type), ['mentioned', 'overflow'])
+  assert.deepEqual(busy.posts[1].messages.map(({ message_id }) => message_id), ['om_testburst1', 'om_testburst2'])
+  assert.deepEqual(quiet.posts.map(({ type }) => type), ['mentioned', 'mentioned', 'mentioned'])
+  assert.equal(fake.state.attempts(initial + 60_000, busy.name), 150)
+  assert.equal(fake.state.attempts(initial + 60_000, quiet.name), 3)
+
+  fake.advance()
+  fake.input.mentioned = [message('later', initial + 70_000)]
+  await checker.poll()
+  assert.equal(fake.state.counts(busy.name).deferred, 1)
+  assert.equal(fake.state.counts(quiet.name).deferred, 0)
+  assert.equal(quiet.posts.at(-1).message_id, 'om_testlater')
+  fake.advance(HOUR_MS)
+  await checker.poll()
+  assert.equal(busy.posts.at(-1).messages[0].message_id, 'om_testlater')
+  assert.equal(fake.state.counts(busy.name).deferred, 0)
+  assert.equal(quiet.posts.length, 4)
+})
+
+test('routes that exclude overflow defer excess messages and send them individually later', async (context) => {
+  const fake = harness(context)
+  const route = captureRoute('mentions', { types: ['mentioned'] })
+  const checker = fake.makeChecker({ routes: [route] })
+  await checker.poll()
+  fake.advance()
+  for (let attempt = 0; attempt < 149; attempt += 1) {
+    fake.state.beginAttempt(initial + 60_000, [], 150, false, route.name)
+  }
+  fake.input.mentioned = ['first', 'second'].map((id) => message(id, initial + 1000))
+  await checker.poll()
+  assert.equal(fake.state.counts(route.name).deferred, 1)
+  assert.equal(route.posts.length, 1)
+  fake.advance(HOUR_MS)
+  await checker.poll()
+  assert.deepEqual(route.posts.map(({ type, message_id }) => [type, message_id]), [
+    ['mentioned', 'om_testfirst'], ['mentioned', 'om_testsecond']
+  ])
+})
+
+test('an unsuccessful route leaves only its own delivery uncertain across restart', async (context) => {
+  const fake = harness(context)
+  const working = captureRoute('working')
+  const attempts = []
+  const broken = { name: 'broken', async post(payload) {
+    assert.equal(fake.state.counts('broken').processing, 1)
+    attempts.push(payload)
+    return { ok: false, retry: true, reason: 'HTTP 503' }
+  } }
+  const options = { routes: [broken, working] }
+  const checker = fake.makeChecker(options)
+  await checker.poll()
+  fake.advance()
+  fake.input.mentioned = [message('once', initial + 1000)]
+  assert.equal((await checker.poll()).failures, 1)
+  assert.equal(attempts.length, 3)
+  assert.equal(working.posts.length, 1)
+  assert.equal(fake.state.counts(working.name).delivered, 1)
+  assert.equal(fake.state.get('lastDelivery:broken'), null)
+
+  fake.advance()
+  await fake.restart(options).poll()
+  assert.equal(attempts.length, 3)
+  assert.equal(working.posts.length, 1)
+  assert.equal(fake.state.counts('broken').unconfirmed, 1)
+  assert.equal(fake.state.counts(working.name).delivered, 1)
+})
+
+test('sends each matching route one login expiry notice, regardless of its chat filter', async (context) => {
+  const fake = harness(context)
+  const all = captureRoute('all')
+  const expiry = captureRoute('expiry', { types: ['login_expired'], chats: ['oc_testOther'] })
+  const mentions = captureRoute('mentions', { types: ['mentioned'] })
+  const options = { routes: [all, expiry, mentions], watchLogin: true }
+  const checker = fake.makeChecker(options)
+  await checker.poll()
+  fake.advance()
+  fake.lark.auth = async () => { throw new LarkError('飞书用户登录失效', 'auth') }
+  await checker.poll()
+  fake.advance()
+  await fake.restart(options).poll()
+  assert.deepEqual(all.posts, [{ type: 'login_expired', time: new Date(initial + 60_000).toISOString() }])
+  assert.deepEqual(expiry.posts, all.posts)
+  assert.deepEqual(mentions.posts, [])
+  assert.equal(fake.searched.length, 0)
+  assert.equal(fake.state.counts(all.name).delivered, 1)
+  assert.equal(fake.state.attempts(initial + 120_000, expiry.name), 1)
+})
+
+test('migrates legacy default deliveries and quota without replaying settled or interrupted events', async (context) => {
+  const fixtureTime = initial + 1000
+  const oldMessages = ['sent', 'uncertain', 'interrupted', 'pending'].map((id) => message(id, fixtureTime))
+  const fake = harness(context, (directory) => {
+    const db = new DatabaseSync(join(directory, 'state.sqlite'))
+    db.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE messages (
+        message_id TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL, update_key TEXT
+      );
+      CREATE TABLE attempts (at_ms INTEGER NOT NULL);
+    `)
+    const set = db.prepare('INSERT INTO meta VALUES (?, ?)')
+    set.run('baseline', JSON.stringify(initial))
+    set.run('cursor', JSON.stringify(initial + 30_000))
+    set.run('loginExpiry', JSON.stringify({ time: new Date(initial).toISOString(), attempted: true }))
+    const statuses = ['delivered', 'unconfirmed', 'processing', 'queued']
+    const insert = db.prepare('INSERT INTO messages VALUES (?, ?, ?, NULL)')
+    for (const [index, input] of oldMessages.entries()) {
+      const event = toEvent(input, 'mentioned', owner, { start: initial, end: initial + 60_000, baseline: initial })
+      insert.run(event.message_id, statuses[index], JSON.stringify(event))
+    }
+    db.prepare('INSERT INTO attempts VALUES (?)').run(initial + 30_000)
+    db.close()
+    const reader = openState(directory)
+    try {
+      assert.equal(reader.counts().delivered, 1)
+      assert.equal(reader.counts('other').delivered, 0)
+    } finally {
+      reader.close()
+    }
+  })
+  const defaultRoute = captureRoute('default')
+  const other = captureRoute('other')
+  const checker = fake.restart({ routes: [defaultRoute, other], watchLogin: true })
+  assert.deepEqual(fake.state.counts(), { queued: 1, deferred: 0, processing: 0, delivered: 1, unconfirmed: 2 })
+  assert.equal(fake.state.attempts(initial + 60_000, 'default'), 1)
+  assert.equal(fake.state.attempts(initial + 60_000, 'other'), 0)
+
+  fake.advance()
+  fake.lark.auth = async () => { throw new LarkError('飞书用户登录失效', 'auth') }
+  await checker.poll()
+  assert.deepEqual(defaultRoute.posts, [])
+  assert.deepEqual(other.posts.map(({ type }) => type), ['login_expired'])
+
+  fake.advance()
+  fake.lark.auth = async () => owner
+  fake.input.mentioned = oldMessages
+  await checker.poll()
+  assert.deepEqual(defaultRoute.posts.map(({ message_id }) => message_id), ['om_testpending'])
+  assert.deepEqual(other.posts.map(({ type }) => type), ['login_expired'])
+  assert.equal(fake.state.counts().delivered, 2)
+  assert.equal(fake.state.counts().unconfirmed, 2)
+})
 
 test('first live run sets a cursor and later overlaps it without firing older history', async (context) => {
   const fake = harness(context)

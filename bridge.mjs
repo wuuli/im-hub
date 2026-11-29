@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isChatId, isMessageId, isOpenId, LarkError, SEARCH_TYPES } from './lark.mjs'
+import { matchesRoute } from './routes.mjs'
 import { StateError } from './state.mjs'
 import { createWatch, DEFAULT_TOPIC_LIMIT, updatePayload } from './watch.mjs'
 
@@ -102,73 +103,90 @@ export function createWebhook(url, signal, fetcher = fetch, now = Date.now) {
 
 export function createChecker({
   lark, state, post, signal, log, since = null, pageLimit = 1,
-  watchLogin = false, now = Date.now, pause = sleep, watchChats = [], topicLimit = DEFAULT_TOPIC_LIMIT
+  watchLogin = false, now = Date.now, pause = sleep, watchChats = [], topicLimit = DEFAULT_TOPIC_LIMIT,
+  routes = post ? [{ name: 'default', post }] : []
 }) {
-  if (post && !state) throw new StateError('投递需要可写状态。')
-  const watch = post && createWatch({ lark, state, watchChats, topicLimit, toEvent, messageTime, log })
+  const enabled = routes.length > 0
+  if (enabled && !state) throw new StateError('投递需要可写状态。')
+  const matchingRoutes = (event) => routes.filter((route) => matchesRoute(route, event))
+  const matchNames = (event) => matchingRoutes(event).map(({ name }) => name)
+  function admit(events, time, checkpoints = []) {
+    const unmatched = state.admit(events, time, checkpoints, matchNames)
+    for (const { type, message_id } of unmatched) log(`${type} ${message_id} 没有匹配的路由。`)
+  }
+  const watch = enabled ? createWatch({ lark, state, watchChats, topicLimit, toEvent, messageTime, log, admit, matchNames }) : null
   let baseline = since ?? state?.get('baseline') ?? null
   let cursor = since ?? state?.get('cursor') ?? null
   let loginExpiry = watchLogin ? state?.get('loginExpiry') : null
   let scan
   const previewSeen = new Map()
 
-  async function tryDelivery(events, aggregate, update) {
+  async function tryDelivery({ name, post }, events, aggregate, limit, update) {
     const payload = update ?? (aggregate ? { type: 'overflow', count: events.length, messages: events } : events[0])
-    const limit = aggregate || update ? HOUR_LIMIT : HOUR_LIMIT - 1
     let reason = '小时投递配额已用完'
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       signal.throwIfAborted()
-      if (!state.beginAttempt(now(), events, limit, attempt === 0)) break
-      if (aggregate && attempt === 0) log(`接近小时限额，合并提醒「还有 ${events.length} 条」。`)
+      if (!state.beginAttempt(now(), events, limit, attempt === 0, name)) break
+      if (aggregate && attempt === 0) log(`路由 ${name} 接近小时限额，合并提醒「还有 ${events.length} 条」。`)
       const result = await post(payload)
       if (result.ok) {
-        state.deliver(events, watch.deliveryCheckpoints(events, now()))
+        state.deliver(name, now(), events, watch.deliveryCheckpoints)
         return true
       }
       reason = result.reason
       if (update || !result.retry || attempt === MAX_RETRIES ||
-          state.attempts(now()) >= limit || result.retryDelay > 4_000) break
+          state.attempts(now(), name) >= limit || result.retryDelay > 4_000) break
       const delay = Math.max(500 * 2 ** attempt, result.retryDelay ?? 0)
-      log(`Webhook 投递失败（${reason}），${delay} 毫秒后重试。`)
+      log(`路由 ${name} 投递失败（${reason}），${delay} 毫秒后重试。`)
       await pause(delay, undefined, { signal })
     }
     const subject = aggregate || update ? `${events.length} 条合并消息` : events[0].message_id
-    log(`Webhook 投递失败（${reason}），${subject} 留在处理中。`)
+    log(`路由 ${name} 投递失败（${reason}），${subject} 留在处理中。`)
     return false
   }
 
-  async function drain() {
-    state.clearOldAttempts(now())
+  async function drainRoute(route) {
+    const { name } = route
+    const canAggregate = matchesRoute(route, { type: 'overflow' })
     const deadline = now() + DELIVERY_WINDOW_MS
     let failures = 0
     while (now() < deadline) {
-      const { count, deferred } = state.pendingStats()
+      const { count, deferred } = state.pendingStats(name)
       if (!count) break
-      const remaining = HOUR_LIMIT - state.attempts(now())
+      const remaining = HOUR_LIMIT - state.attempts(now(), name)
       if (remaining <= 0) {
-        const newlyDeferred = state.defer()
-        if (newlyDeferred) log(`已达小时限额，还有 ${count} 条待合并。`)
+        const newlyDeferred = state.defer(name)
+        if (newlyDeferred) log(`路由 ${name} 已达小时限额，新暂缓 ${newlyDeferred} 条。`)
         break
       }
-      const aggregate = remaining === 1 || deferred > 0
-      const events = state.pending(aggregate ? MAX_BATCH : 1)
-      if (!await tryDelivery(events, aggregate)) failures += 1
+      const aggregate = canAggregate && (remaining === 1 || deferred > 0)
+      const events = state.pending(name, aggregate ? MAX_BATCH : 1)
+      const limit = canAggregate && !aggregate ? HOUR_LIMIT - 1 : HOUR_LIMIT
+      if (!await tryDelivery(route, events, aggregate, limit)) failures += 1
     }
-    for (const key of state.pendingUpdateKeys()) {
+    for (const key of state.pendingUpdateKeys(name)) {
       if (now() >= deadline) break
-      if (state.attempts(now()) >= HOUR_LIMIT) {
-        const newlyDeferred = state.defer()
-        if (newlyDeferred) log('已达小时限额，群与话题更新待合并。')
+      if (state.attempts(now(), name) >= HOUR_LIMIT) {
+        const newlyDeferred = state.defer(name)
+        if (newlyDeferred) log(`路由 ${name} 已达小时限额，群与话题更新待合并。`)
         break
       }
-      const events = state.pendingUpdate(key)
-      if (!await tryDelivery(events, false, updatePayload(events))) failures += 1
+      const events = state.pendingUpdate(name, key)
+      if (!await tryDelivery(route, events, false, HOUR_LIMIT, updatePayload(events))) failures += 1
     }
     return failures
   }
 
+  async function deliverToRoutes(targets, deliver) {
+    // Wait for every delivery before propagating an interruption or a state error.
+    const results = await Promise.allSettled(targets.map(deliver))
+    const failure = results.find(({ status }) => status === 'rejected')
+    if (failure) throw failure.reason
+    return results.reduce((total, { value }) => total + value, 0)
+  }
+
   function start() {
-    if (post) {
+    if (enabled) {
       const interrupted = state.settleInterrupted()
       if (interrupted) log(`发现 ${interrupted} 条处理中消息，已标待确认。`)
     }
@@ -176,21 +194,30 @@ export function createChecker({
 
   async function handleLoginExpiry(checked) {
     scan = null
-    if (!loginExpiry) {
-      loginExpiry = { time: isoTime(checked), attempted: false }
-      if (post) state.set('loginExpiry', loginExpiry)
+    const isNew = !loginExpiry
+    if (isNew) {
+      loginExpiry = { time: isoTime(checked) }
+      if (enabled) state.set('loginExpiry', loginExpiry)
       log('飞书用户登录失效，暂停搜索，每 10 分钟复查。')
     }
-    if (post && state.beginLoginExpiryNotice(now(), HOUR_LIMIT)) {
-      const result = await post({ type: 'login_expired', time: loginExpiry.time })
-      log(result.ok ? '登录失效提醒已送达。' : '登录失效提醒未获成功响应。')
-    }
+    const payload = { type: 'login_expired', time: loginExpiry.time }
+    const targets = matchingRoutes(payload)
+    if (enabled && isNew && !targets.length) log('login_expired 没有匹配的路由。')
+    const id = `login_expired:${loginExpiry.time}`
+    await deliverToRoutes(targets, async ({ name, post }) => {
+      signal.throwIfAborted()
+      if (!state.beginLoginExpiryNotice(now(), HOUR_LIMIT, name, loginExpiry, id, payload)) return 0
+      const result = await post(payload)
+      if (result.ok) state.deliver(name, now(), [{ message_id: id }])
+      log(`路由 ${name} 登录失效提醒${result.ok ? '已送达' : '未获成功响应'}。`)
+      return 0
+    })
     return { complete: false, failures: 0, loginExpired: true }
   }
 
   function recoverLogin() {
     if (!loginExpiry) return
-    if (post) state.set('loginExpiry', null)
+    if (enabled) state.set('loginExpiry', null)
     loginExpiry = null
     log('飞书用户登录已恢复，继续搜索。')
   }
@@ -225,8 +252,8 @@ export function createChecker({
       return false
     }
     const events = [...scan.events.values()].sort((left, right) => left.time.localeCompare(right.time))
-    if (post) {
-      state.admit(events, scan.end)
+    if (enabled) {
+      admit(events, scan.end)
     } else {
       for (const event of events) {
         log(`${event.message_id} ${event.sender_open_id} ${event.time}`)
@@ -256,11 +283,11 @@ export function createChecker({
       if (cursor === null) {
         recoverLogin()
         baseline = cursor = checked
-        if (post) {
+        if (enabled) {
           state.initialize(checked, { ownerId: auth.ownerId, appId: auth.appId })
           state.set('login', { status: 'local_ready', at: isoTime(checked) })
         }
-        log(`首次游标 ${isoTime(cursor)}${post ? '' : '（预览）'}。`)
+        log(`首次游标 ${isoTime(cursor)}${enabled ? '' : '（预览）'}。`)
         return { complete: true, failures: 0 }
       }
       if (!scan && checked <= cursor) {
@@ -269,12 +296,12 @@ export function createChecker({
       const searched = Boolean(scan) || checked > cursor
       complete = await collectSearch(auth, checked, onRequest)
       await watch?.poll(checked, auth, onRequest, canRequest)
-      if (searched && post) {
+      if (searched && enabled) {
         state.set('login', { status: 'verified', at: isoTime(checked) })
       }
     } catch (error) {
       if (error instanceof LarkError) {
-        if (post) state.set('login', { status: error.kind === 'auth' ? 'invalid' : error.kind,
+        if (enabled) state.set('login', { status: error.kind === 'auth' ? 'invalid' : error.kind,
           at: isoTime(checked), reason: error.message })
         if (watchLogin && error.kind === 'auth') return handleLoginExpiry(checked)
         if (loginExpiry && error.kind === 'transient') {
@@ -285,7 +312,9 @@ export function createChecker({
       throw error
     }
     recoverLogin()
-    return { complete, failures: post ? await drain() : 0 }
+    if (!enabled) return { complete, failures: 0 }
+    state.clearOldAttempts(now())
+    return { complete, failures: await deliverToRoutes(routes, drainRoute) }
   }
 
   async function poll() {

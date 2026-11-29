@@ -22,7 +22,7 @@ export function updatePayload(events) {
   }
 }
 
-export function createWatch({ lark, state, watchChats, topicLimit, toEvent, messageTime, log }) {
+export function createWatch({ lark, state, watchChats, topicLimit, toEvent, messageTime, log, admit, matchNames }) {
   const groups = new Set(watchChats)
   const scans = new Map()
   let lastScanned = ''
@@ -34,7 +34,7 @@ export function createWatch({ lark, state, watchChats, topicLimit, toEvent, mess
       id, previous[id] ?? { baseline: checked, cursor: checked }
     ]))
     if (Object.keys(previous).length !== groups.size || added.length) {
-      state.configureWatchGroups(next, added)
+      state.configureWatchGroups(next, added, matchNames)
     }
   }
 
@@ -170,7 +170,7 @@ export function createWatch({ lark, state, watchChats, topicLimit, toEvent, mess
         }
         const events = [...scan.events.values()].filter((event) =>
           scan.checkpoint || event.updateKey === undefined || activeIds.has(event.updateKey))
-        state.admit(events, undefined, checkpoints)
+        admit(events, undefined, checkpoints)
         scans.delete(key)
       } catch (error) {
         if (!(error instanceof LarkError) || !['permissions', 'transient'].includes(error.kind)) throw error
