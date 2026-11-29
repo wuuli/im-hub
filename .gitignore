@@ -1,0 +1,4 @@
+/config.local.json
+/.bridge/
+/node_modules/
+*.log

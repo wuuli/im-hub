@@ -1,0 +1,251 @@
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, readdirSync } from 'node:fs'
+import { basename, delimiter, dirname, join, resolve } from 'node:path'
+
+const WINDOWS = process.platform === 'win32'
+const ENTRY_SUFFIX = ['node_modules', '@larksuite', 'cli', 'scripts', 'run.js']
+const SEARCH_LIMITS = { timeoutMs: 20_000, stdoutBytes: 16 * 1024 * 1024, stderrBytes: 256 * 1024 }
+const SERVER_REFUSALS = new Set(['missing_scope', 'token_scope_insufficient', 'app_scope_not_applied'])
+const MESSAGES_PATH = '/open-apis/im/v1/messages'
+const MESSAGE_FIELDS = `{
+  message_id, chat_id, thread_id, root_id, parent_id, create_time, deleted,
+  message_position, thread_message_position,
+  sender: (.sender | {id, sender_type}),
+  mentions: [(.mentions // [])[] | {id}]
+}`
+const LIST_FIELDS = `{
+  ok, identity, data: (.data | {
+    has_more, page_token,
+    items: (if (.items | type) == "array" then [.items[] | ${MESSAGE_FIELDS}] else null end)
+  })
+}`
+const MATCH_FIELDS = `{
+  ok, identity, data: (.data | {
+    has_more, page_token,
+    items: (if (.items | type) == "array" then [.items[].meta_data.message_id] else null end)
+  })
+}`
+
+export const SEARCH_TYPES = ['mentioned', 'direct_message']
+export const isOpenId = (value) => typeof value === 'string' && /^ou_[a-zA-Z0-9]{1,96}$/.test(value)
+export const isChatId = (value) => typeof value === 'string' && /^oc_[a-zA-Z0-9]{1,96}$/.test(value)
+export const isMessageId = (value) => typeof value === 'string' && /^om_[a-zA-Z0-9]{1,96}$/.test(value)
+
+export class LarkError extends Error {
+  constructor(message, kind = 'transient') {
+    super(message)
+    this.kind = kind
+  }
+}
+
+export function findLarkEntry(configuredEntry) {
+  const prefixes = [
+    dirname(process.execPath),
+    ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  ]
+  if (!configuredEntry && WINDOWS && process.env.NVM_HOME && existsSync(process.env.NVM_HOME)) {
+    const versions = readdirSync(process.env.NVM_HOME, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /^v\d+\.\d+\.\d+$/.test(entry.name))
+      .map((entry) => entry.name)
+      .sort((left, right) => right.localeCompare(left, 'en', { numeric: true }))
+    prefixes.push(...versions.map((version) => join(process.env.NVM_HOME, version)))
+  }
+  const entry = configuredEntry
+    ? resolve(configuredEntry)
+    : prefixes.map((prefix) => join(prefix, ...ENTRY_SUFFIX)).find((candidate) => existsSync(candidate))
+  if (!entry || !existsSync(entry) || !/\.[cm]?js$/i.test(entry)) {
+    throw new LarkError('找不到 lark-cli 的 JS 入口，请设置 larkCliEntry。', 'setup')
+  }
+  if (basename(entry) === 'run.js' && basename(dirname(dirname(entry))) === 'cli') {
+    const bin = resolve(dirname(entry), '..', 'bin', WINDOWS ? 'lark-cli.exe' : 'lark-cli')
+    if (!existsSync(bin)) throw new LarkError('本机缺少 lark-cli 可执行文件。', 'setup')
+  }
+  return entry
+}
+
+function terminate(child) {
+  if (!child.pid || child.exitCode !== null) return
+  try {
+    if (WINDOWS) {
+      const taskkill = process.env.SystemRoot
+        ? join(process.env.SystemRoot, 'System32', 'taskkill.exe')
+        : 'taskkill.exe'
+      spawnSync(taskkill, ['/pid', String(child.pid), '/t', '/f'], {
+        timeout: 5_000, stdio: 'ignore', windowsHide: true
+      })
+      child.kill()
+    } else {
+      process.kill(-child.pid, 'SIGKILL')
+    }
+  } catch {
+    child.kill()
+  }
+}
+
+function execute(entry, args, signal) {
+  signal.throwIfAborted()
+  const env = {
+    ...process.env,
+    LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+    LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1'
+  }
+  delete env.ORCA_WEBHOOK_URL
+  return new Promise((resolveResult, reject) => {
+    const child = spawn(process.execPath, [entry, ...args], {
+      env, stdio: ['ignore', 'pipe', 'pipe'], detached: !WINDOWS, windowsHide: true
+    })
+    let failure
+    function stop(error) {
+      if (failure) return
+      failure = error
+      terminate(child)
+    }
+    const onAbort = () => stop(signal.reason)
+    const timer = setTimeout(() => stop(new LarkError('lark-cli 查询超时。')), SEARCH_LIMITS.timeoutMs)
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    function capture(stream, limit) {
+      const chunks = []
+      let bytes = 0
+      stream.on('data', (chunk) => {
+        bytes += chunk.length
+        if (bytes <= limit) chunks.push(chunk)
+        else stop(new LarkError('lark-cli 返回内容超过读取上限。'))
+      })
+      return chunks
+    }
+
+    const stdout = capture(child.stdout, SEARCH_LIMITS.stdoutBytes)
+    const stderr = capture(child.stderr, SEARCH_LIMITS.stderrBytes)
+    child.once('error', () => { failure ??= new LarkError('无法启动 lark-cli。', 'setup') })
+    child.once('close', (code) => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      if (failure) reject(failure)
+      else resolveResult({ code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) })
+    })
+  })
+}
+
+function parseJson(buffer) {
+  try {
+    return JSON.parse(buffer.toString('utf8'))
+  } catch {
+    return null
+  }
+}
+
+function parseReply({ code, stdout, stderr }) {
+  const reply = parseJson(stdout)
+  if (code === 0 && reply && reply.ok !== false) return reply
+  const problem = reply?.error ?? parseJson(stderr)?.error
+  if (problem?.type === 'authentication' || problem?.subtype === 'user_unauthorized') {
+    throw new LarkError('飞书用户登录失效，请重新登录。', 'auth')
+  }
+  if (SERVER_REFUSALS.has(problem?.subtype)) {
+    throw new LarkError('飞书用户授权缺少只读权限，请检查授权。', 'permissions')
+  }
+  throw new LarkError('lark-cli 查询失败或返回无法识别的结果。')
+}
+
+export function interpretAuth(reply, now) {
+  const user = reply.identities?.user
+  if (user?.status === 'missing' || user?.status === 'expired' || user?.tokenStatus === 'expired' ||
+      (user?.tokenStatus === 'needs_refresh' && Date.parse(user.refreshExpiresAt) <= now)) {
+    throw new LarkError('飞书用户登录失效，请重新登录。', 'auth')
+  }
+  if (user?.status !== 'ready' || !user.available || !isOpenId(user.openId) ||
+      !['valid', 'needs_refresh'].includes(user.tokenStatus)) {
+    throw new LarkError('无法确认飞书用户登录状态。')
+  }
+  return {
+    ownerId: user.openId,
+    appId: typeof reply.appId === 'string' && /^cli_[a-zA-Z0-9]+$/.test(reply.appId) ? reply.appId : null,
+    brand: reply.brand,
+    canRefresh: user.tokenStatus === 'needs_refresh'
+  }
+}
+
+const isoSeconds = (time) => new Date(time).toISOString().replace(/\.\d{3}Z$/, '+00:00')
+
+function readItems(reply) {
+  if (reply.identity !== 'user' || reply.ok !== true || !Array.isArray(reply.data?.items)) {
+    throw new LarkError('飞书未返回完整的消息列表，保留原游标。')
+  }
+  return reply.data.items
+}
+
+function readPage(reply, pageToken) {
+  const items = readItems(reply)
+  const { has_more: hasMore, page_token: nextPage } = reply.data
+  if (typeof hasMore !== 'boolean' ||
+      (hasMore && (typeof nextPage !== 'string' || !nextPage || nextPage === pageToken))) {
+    throw new LarkError('飞书未返回完整的分页信息，保留原游标。')
+  }
+  return { items, nextPage: hasMore ? nextPage : null }
+}
+
+export function createLark({ entry, profile, signal, invoke = execute, now = Date.now }) {
+  async function command(args) {
+    const globalArgs = profile ? ['--profile', profile] : []
+    return parseReply(await invoke(entry, [...globalArgs, ...args], signal))
+  }
+
+  // The shortcuts fetch display names, attachments and replies before applying jq.
+  // Use their read endpoints directly to fetch metadata with one request per call.
+  function api(method, path, { params, data, jq, onRequest }) {
+    onRequest?.()
+    return command([
+      'api', method, path, '--as', 'user', '--params', JSON.stringify(params),
+      ...(data ? ['--data', JSON.stringify(data)] : []), '--jq', jq
+    ])
+  }
+
+  return {
+    async auth() {
+      return interpretAuth(await command(['auth', 'status', '--json']), now())
+    },
+    async search(type, { start, end, pageToken, pageLimit = 1, onRequest }) {
+      const chatType = type === 'mentioned' ? 'group' : 'p2p'
+      const data = { query: '', filter: {
+        chat_type: chatType, exclude_from_types: ['bot'],
+        ...(type === 'mentioned' && { is_at_me: true }),
+        time_range: { start_time: isoSeconds(start), end_time: isoSeconds(end) }
+      } }
+      const messages = []
+      for (let page = 0; page < pageLimit; page += 1) {
+        const reply = await api('POST', `${MESSAGES_PATH}/search`, {
+          params: { page_size: '30', ...(pageToken && { page_token: pageToken }) },
+          data, jq: MATCH_FIELDS, onRequest
+        })
+        const { items: ids, nextPage } = readPage(reply, pageToken)
+        if (!ids.every(isMessageId) || ids.length > 30) throw new LarkError('飞书搜索返回无效的消息编号。')
+        if (ids.length) {
+          const details = await api('GET', `${MESSAGES_PATH}/mget`, {
+            params: { message_ids: ids }, jq: LIST_FIELDS, onRequest
+          })
+          for (const message of readItems(details)) messages.push({ ...message, chat_type: chatType })
+        }
+        pageToken = nextPage
+        if (!pageToken) break
+      }
+      return { messages, nextPage: pageToken }
+    },
+    async list({ chatId, threadId, start, end, pageToken, onRequest }) {
+      const reply = await api('GET', MESSAGES_PATH, {
+        params: {
+          container_id_type: threadId ? 'thread' : 'chat', container_id: threadId ?? chatId,
+          sort_type: threadId ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc', page_size: '50',
+          ...(pageToken && { page_token: pageToken }),
+          ...(!threadId && {
+            start_time: String(Math.floor(start / 1000)),
+            end_time: String(Math.ceil(end / 1000)), only_thread_root_messages: 'false'
+          })
+        },
+        jq: LIST_FIELDS, onRequest
+      })
+      const { items, nextPage } = readPage(reply, pageToken)
+      return { messages: items, nextPage }
+    }
+  }
+}

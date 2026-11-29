@@ -1,0 +1,16 @@
+{
+  "webhookUrl": "",
+  "watchChats": [],
+  "intervalSeconds": 60,
+  "larkCliEntry": "",
+  "larkProfile": "",
+  "maxTrackedTopics": 30,
+  "_说明": {
+    "webhookUrl": "Orca 自动化提供的 webhook URL。留空时手动运行只预览。",
+    "watchChats": "要监听的飞书群聊编号。空数组表示跳过指定群监听。",
+    "intervalSeconds": "轮询间隔，单位为秒。可填 5 至 3600 的整数。",
+    "larkCliEntry": "lark-cli 的 JavaScript 入口（scripts/run.js）。留空时自动查找。",
+    "larkProfile": "lark-cli 的用户配置名称。留空时使用当前配置。",
+    "maxTrackedTopics": "同一时间最多跟踪多少个话题。可填正整数。"
+  }
+}
