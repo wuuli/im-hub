@@ -2,10 +2,12 @@ import { isChatId, SEARCH_TYPES } from './lark.mjs'
 
 export const EVENT_TYPES = [...SEARCH_TYPES, 'overflow', 'chat_update', 'thread_update', 'login_expired']
 const connectorHosts = new Set(['connector.orca.dev', 'connector.onorca.dev', 'hooks.orca.dev'])
-const isRouteName = (value) => typeof value === 'string' && /^[a-z0-9-]+$/.test(value)
+export const isRouteName = (value) => typeof value === 'string' && /^[a-z0-9-]+$/.test(value)
 
-function parseWebhook(address) {
-  const url = typeof address === 'string' && URL.parse(address.trim())
+export function parseWebhook(address) {
+  if (typeof address !== 'string') return
+  let url
+  try { url = new URL(address.trim()) } catch { return }
   if (url && url.protocol === 'https:' && connectorHosts.has(url.hostname) &&
       !url.port && !url.username && !url.password && !url.search && !url.hash &&
       /^\/hooks\/wh_[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/.test(url.pathname)) return url

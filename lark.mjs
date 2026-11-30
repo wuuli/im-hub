@@ -7,6 +7,16 @@ const ENTRY_SUFFIX = ['node_modules', '@larksuite', 'cli', 'scripts', 'run.js']
 const SEARCH_LIMITS = { timeoutMs: 20_000, stdoutBytes: 16 * 1024 * 1024, stderrBytes: 256 * 1024 }
 const SERVER_REFUSALS = new Set(['missing_scope', 'token_scope_insufficient', 'app_scope_not_applied'])
 const MESSAGES_PATH = '/open-apis/im/v1/messages'
+const CHATS_PATH = '/open-apis/im/v1/chats'
+const CHAT_ACCESS_FIELDS = `{
+  ok, identity, data: (if (.data | type) == "object" then {items: (.data.items // []) | map(.message_id)} else null end)
+}`
+const CHAT_SEARCH_FIELDS = `{
+  ok, identity, data: (.data | {
+    has_more, total, notice: (.notice != null and .notice != ""),
+    chats: (if (.chats | type) == "array" then [.chats[] | {chat_id, name, member_count, user_count}] else null end)
+  })
+}`
 const MESSAGE_FIELDS = `{
   message_id, chat_id, thread_id, root_id, parent_id, create_time, deleted,
   message_position, thread_message_position,
@@ -27,6 +37,9 @@ const MATCH_FIELDS = `{
 }`
 
 export const SEARCH_TYPES = ['mentioned', 'direct_message']
+export const REQUIRED_SCOPES = [
+  'search:message', 'im:message:readonly', 'im:message.group_msg:get_as_user', 'im:message.p2p_msg:get_as_user'
+]
 export const isOpenId = (value) => typeof value === 'string' && /^ou_[a-zA-Z0-9]{1,96}$/.test(value)
 export const isChatId = (value) => typeof value === 'string' && /^oc_[a-zA-Z0-9]{1,96}$/.test(value)
 export const isMessageId = (value) => typeof value === 'string' && /^om_[a-zA-Z0-9]{1,96}$/.test(value)
@@ -43,16 +56,19 @@ export function findLarkEntry(configuredEntry) {
     dirname(process.execPath),
     ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)
   ]
-  if (!configuredEntry && WINDOWS && process.env.NVM_HOME && existsSync(process.env.NVM_HOME)) {
+  if (!configuredEntry?.trim() && WINDOWS && process.env.NVM_HOME && existsSync(process.env.NVM_HOME)) {
     const versions = readdirSync(process.env.NVM_HOME, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() && /^v\d+\.\d+\.\d+$/.test(entry.name))
       .map((entry) => entry.name)
       .sort((left, right) => right.localeCompare(left, 'en', { numeric: true }))
     prefixes.push(...versions.map((version) => join(process.env.NVM_HOME, version)))
   }
-  const entry = configuredEntry
+  const candidates = prefixes.flatMap((prefix) => [
+    join(prefix, ...ENTRY_SUFFIX), ...(WINDOWS ? [] : [join(prefix, '..', 'lib', ...ENTRY_SUFFIX)])
+  ])
+  const entry = configuredEntry?.trim()
     ? resolve(configuredEntry)
-    : prefixes.map((prefix) => join(prefix, ...ENTRY_SUFFIX)).find((candidate) => existsSync(candidate))
+    : candidates.find((candidate) => existsSync(candidate))
   if (!entry || !existsSync(entry) || !/\.[cm]?js$/i.test(entry)) {
     throw new LarkError('找不到 lark-cli 的 JS 入口，请设置 larkCliEntry。', 'setup')
   }
@@ -162,7 +178,8 @@ export function interpretAuth(reply, now) {
     ownerId: user.openId,
     appId: typeof reply.appId === 'string' && /^cli_[a-zA-Z0-9]+$/.test(reply.appId) ? reply.appId : null,
     brand: reply.brand,
-    canRefresh: user.tokenStatus === 'needs_refresh'
+    canRefresh: user.tokenStatus === 'needs_refresh',
+    scopes: typeof user.scope === 'string' ? user.scope.split(/[\s,]+/).filter(Boolean) : []
   }
 }
 
@@ -204,6 +221,51 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
   return {
     async auth() {
       return interpretAuth(await command(['auth', 'status', '--json']), now())
+    },
+    async checkChat(chatId) {
+      const reply = await api('GET', MESSAGES_PATH, {
+        params: { container_id_type: 'chat', container_id: chatId, page_size: '1' },
+        jq: CHAT_ACCESS_FIELDS
+      })
+      readItems(reply)
+    },
+    async findChats(query) {
+      let reply
+      try {
+        reply = await command([
+          'im', '+chat-search', '--as', 'user', `--query=${query}`, '--disable-search-by-user',
+          '--search-types', 'private,external,public_joined', '--page-size', '10', '--jq', CHAT_SEARCH_FIELDS
+        ])
+      } catch (error) {
+        if (error.kind === 'permissions') {
+          throw new LarkError('按群名搜索需要飞书只读权限 im:chat:read。', 'permissions')
+        }
+        throw error
+      }
+      const { chats, has_more: hasMore, total, notice } = reply.data ?? {}
+      const empty = chats === null && total === 0 && hasMore === false
+      if (reply.ok !== true || reply.identity !== 'user' || (!Array.isArray(chats) && !empty) || notice) {
+        throw new LarkError('飞书未返回完整的群搜索结果，请检查关键词后重试。')
+      }
+      const count = (value) => (/^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value)) ? Number(value) : null)
+      const candidates = []
+      for (const chat of chats ?? []) {
+        if (!isChatId(chat?.chat_id) || typeof chat.name !== 'string') continue
+        let members = count(chat.user_count) ?? count(chat.member_count)
+        if (members === null) {
+          try {
+            const detail = await api('GET', `${CHATS_PATH}/${chat.chat_id}`, {
+              params: {}, jq: '{ok, identity, data: (.data | {user_count})}'
+            })
+            if (detail.identity === 'user' && detail.ok === true) members = count(detail.data?.user_count)
+          } catch (error) {
+            signal.throwIfAborted()
+            if (!(error instanceof LarkError) || error.kind === 'auth') throw error
+          }
+        }
+        candidates.push({ id: chat.chat_id, name: chat.name, members })
+      }
+      return { candidates, hasMore: hasMore === true }
     },
     async search(type, { start, end, pageToken, pageLimit = 1, onRequest }) {
       const chatType = type === 'mentioned' ? 'group' : 'p2p'

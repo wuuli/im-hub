@@ -11,7 +11,7 @@ const webhookAddress = (hostname = 'hooks.orca.dev') => `https://${hostname}/hoo
 function statusFixture(context) {
   const directory = mkdtempSync(join(tmpdir(), 'lark-orca-webhook-test-'))
   context.after(() => rmSync(directory, { recursive: true, force: true }))
-  for (const file of ['cli.mjs', 'bridge.mjs', 'routes.mjs', 'state.mjs', 'watch.mjs']) {
+  for (const file of ['cli.mjs', 'bridge.mjs', 'config.mjs', 'doctor.mjs', 'routes.mjs', 'setup.mjs', 'state.mjs', 'watch.mjs']) {
     copyFileSync(new URL(file, import.meta.url), join(directory, file))
   }
   writeFileSync(join(directory, 'lark.mjs'), `
@@ -20,15 +20,16 @@ export const isOpenId = () => false
 export const isChatId = (id) => /^oc_[a-zA-Z]+$/.test(id)
 export const isMessageId = () => false
 export const SEARCH_TYPES = ['mentioned', 'direct_message']
+export const REQUIRED_SCOPES = []
 export const findLarkEntry = () => undefined
 export const createLark = () => ({ auth: async () => ({ canRefresh: false }) })
 `)
-  return (config, override) => {
+  return (config, override, command = ['status']) => {
     writeFileSync(join(directory, 'config.local.json'), JSON.stringify(config))
     const env = { ...process.env }
     delete env.ORCA_WEBHOOK_URL
     if (override !== undefined) env.ORCA_WEBHOOK_URL = override
-    return spawnSync(process.execPath, ['cli.mjs', 'status'], { cwd: directory, encoding: 'utf8', env })
+    return spawnSync(process.execPath, ['cli.mjs', ...command], { cwd: directory, encoding: 'utf8', env })
   }
 }
 
@@ -104,4 +105,21 @@ test('rejects duplicate and invalid route names, addresses, types and chats', ()
   assert.ok(duplicates.every(({ error }) => /重名|重复/.test(error)))
   assert.ok(configureRoutes({ routes: [{ ...valid, name: 'default' }], webhookUrl: valid.webhookUrl })
     .every(({ error }) => /重复/.test(error)))
+})
+
+test('doctor --json emits the same checks as the line-oriented report', (context) => {
+  const run = statusFixture(context)
+  const config = { webhookUrl: webhookAddress() }
+  const json = run(config, undefined, ['doctor', '--json'])
+  const text = run(config, undefined, ['doctor'])
+  const result = JSON.parse(json.stdout)
+  assert.equal(json.status, 1)
+  assert.equal(text.status, 1)
+  assert.equal(result.ok, false)
+  assert.equal(result.checks.find(({ id }) => id === 'webhook').ok, true)
+  assert.equal(result.checks.find(({ id }) => id === 'last_round').ok, false)
+  const lines = text.stdout.trim().split(/\r?\n/)
+  assert.equal(lines.length, result.checks.length + 1)
+  assert.match(lines.at(-1), /^总评：/)
+  assert.doesNotMatch(json.stdout + text.stdout, /https?:|fixture_key/)
 })

@@ -51,17 +51,26 @@ function prepareSchema(db) {
   })
 }
 
-export function lockRunner(directory) {
+function lockDatabase(directory, name, busyMessage, timeout = 0) {
   mkdirSync(directory, { recursive: true })
-  const lock = new DatabaseSync(join(directory, 'runner.sqlite'))
+  const lock = new DatabaseSync(join(directory, name))
   try {
+    if (timeout) lock.exec(`PRAGMA busy_timeout = ${timeout}`)
     lock.exec('BEGIN IMMEDIATE')
     return lock
   } catch (error) {
     lock.close()
-    if (error.errcode === 5) throw new StateError('小桥已在运行。')
+    if (error.errcode === 5) throw new StateError(busyMessage)
     throw error
   }
+}
+
+export function lockRunner(directory) {
+  return lockDatabase(directory, 'runner.sqlite', '小桥已在运行。')
+}
+
+export function lockConfiguration(directory) {
+  return lockDatabase(directory, 'config.sqlite', '配置正在更新，请稍后重试。', 5000)
 }
 
 export function openState(directory, writable = false, acquireLock = writable) {
