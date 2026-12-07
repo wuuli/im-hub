@@ -1,8 +1,28 @@
 {
-  "name": "lark-orca-bridge",
-  "private": true,
-  "license": "MIT",
+  "name": "@wuuli/im-hub",
+  "version": "0.1.1-beta.0",
+  "description": "IM Hub: local read-only Feishu message hub with CLI, daemon and stdio MCP",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wuuli/im-hub.git"
+  },
+  "homepage": "https://github.com/wuuli/im-hub#readme",
+  "bugs": {
+    "url": "https://github.com/wuuli/im-hub/issues"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
   "type": "module",
+  "bin": {
+    "im-hub": "cli.mjs",
+    "im-hub-mcp": "mcp.mjs",
+    "im-hub-daemon": "daemon.mjs"
+  },
+  "files": [
+    "*.mjs", "!*.test.mjs", "config.example.json", "prompts/", "scripts/", "AGENTS.md"
+  ],
   "engines": {
     "node": ">=22.13.0 <23"
   },

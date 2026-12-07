@@ -1,5 +1,3 @@
 /config.local.json
 /config.local.json.*.tmp
 /.bridge/
-/node_modules/
-*.log

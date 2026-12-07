@@ -3,12 +3,14 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { configure } from './config.mjs'
 import { doctor } from './doctor.mjs'
 import { createLark, LarkError, REQUIRED_SCOPES } from './lark.mjs'
-import { addChat, parseChat, removeChat, setWebhook, systemClipboard } from './setup.mjs'
+import { addChat, parseChat, removeChat, setAutomation, setWebhook, systemClipboard } from './setup.mjs'
 
 const address = `https://${'hooks.orca.dev'}/hooks/wh_fixture/fixture_key`
 const replacement = address.replace('fixture_key', 'replacement_key')
+const automationId = '00000000-0000-4000-8000-000000000001'
 const lastRound = '2026-11-30T00:00:00.000Z'
 const signal = new AbortController().signal
 
@@ -27,7 +29,8 @@ function fixture(context) {
 function diagnostic(root, options) {
   return doctor({ root, signal, platform: 'win32', version: 'v22.13.0',
     now: () => Date.parse(lastRound) + 30_000,
-    backgroundStatus: () => '运行中', readLastRound: () => lastRound,
+    backgroundStatus: () => ({ state: '运行中', watchdog: true }), readLastRound: () => lastRound,
+    readUnexpectedErrors: () => 0,
     resolveEntry: () => 'fixture.mjs',
     makeLark: () => ({ auth: async () => ({ scopes: REQUIRED_SCOPES }), checkChat: async () => {} }),
     ...options })
@@ -51,6 +54,7 @@ test('doctor checks each route and watched chat without echoing secrets or writi
   assert.deepEqual(calls, ['oc_testOne', 'oc_testTwo'])
   assert.equal(result.checks.filter(({ id }) => id === 'webhook').length, 2)
   assert.equal(byId(result).last_round.lastRoundAt, lastRound)
+  assert.equal(byId(result).watchdog.ok, true)
   assert.doesNotMatch(JSON.stringify(result), /https?:|fixture_key|replacement_key|fixture-person|fixture_scope/)
   assert.deepEqual(readFileSync(local), original)
   assert.deepEqual(readdirSync(root).sort(), ['config.example.json', 'config.local.json'])
@@ -60,15 +64,35 @@ test('doctor lists missing scopes, invalid routes, denied groups and stale round
   const { root, save } = fixture(t)
   save({ routes: [{ name: address, webhookUrl: address }], watchChats: ['oc_testDenied'] })
   const result = await diagnostic(root, {
-    backgroundStatus: () => '未运行', now: () => Date.parse(lastRound) + 300_000,
+    backgroundStatus: () => ({ state: '未运行', watchdog: false }), now: () => Date.parse(lastRound) + 300_000,
     makeLark: () => ({ auth: async () => ({ scopes: REQUIRED_SCOPES.slice(1, 2) }),
       async checkChat() { throw new LarkError(address, 'permissions') } })
   })
   assert.equal(result.ok, false)
   const checks = byId(result)
   assert.deepEqual(checks.lark_scopes.missingScopes, REQUIRED_SCOPES.filter((_, index) => index !== 1))
-  for (const id of ['webhook', 'watch_chat', 'background', 'last_round']) assert.equal(checks[id].ok, false, id)
+  for (const id of ['webhook', 'watch_chat', 'background', 'watchdog', 'last_round']) assert.equal(checks[id].ok, false, id)
   assert.equal(checks.last_round.lastRoundAt, lastRound)
+  assert.doesNotMatch(JSON.stringify(result), /https?:|fixture_key/)
+})
+
+test('existing default routes can enable verification and doctor distinguishes stale and replayed messages', async (t) => {
+  const files = fixture(t)
+  files.save({ webhookUrl: address, postTimeoutSeconds: 30 })
+  setAutomation({ ...files, route: 'default', automationId })
+  const saved = files.read()
+  assert.equal(saved.webhookUrl === address, true)
+  assert.equal(configure(saved).routes[0].automationId, automationId)
+  assert.equal(configure(saved).postTimeoutMs, 30_000)
+  assert.equal(configure(saved, replacement).routes[0].automationId, undefined)
+  assert.throws(() => configure({ postTimeoutSeconds: 50 }), /postTimeoutSeconds/)
+  const result = await diagnostic(files.root, {
+    readVerification: () => ({ pending: 1, resent: 2, resentUnconfirmed: 3, stale: 4 })
+  })
+  const check = byId(result).delivery_verification
+  assert.equal(check.ok, false)
+  assert.equal(check.severity, 'warning')
+  assert.match(check.next, /待核实 1 条.*已补投 2 条.*补投后仍不明 3 条.*4 条已超过 10 分钟/)
   assert.doesNotMatch(JSON.stringify(result), /https?:|fixture_key/)
 })
 

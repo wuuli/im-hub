@@ -1,10 +1,21 @@
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { createSubscriptionStore, matchingSubscription, subscriptionSchema } from './subscriptions.mjs'
 
 export const HOUR_MS = 3_600_000
+export const VERIFY_DELAY_MS = 60_000
 
 export class StateError extends Error {}
+
+function parseStateJson(value) {
+  try {
+    return JSON.parse(value)
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    throw new StateError('状态库包含无效的 JSON。')
+  }
+}
 
 function transaction(db, work) {
   db.exec('BEGIN IMMEDIATE')
@@ -19,9 +30,9 @@ function transaction(db, work) {
 }
 
 function prepareSchema(db) {
-  const columns = db.prepare('PRAGMA table_info(messages)').all().map(({ name }) => name)
-  const legacy = columns.length > 0 && !columns.includes('route')
   transaction(db, () => {
+    const columns = db.prepare('PRAGMA table_info(messages)').all().map(({ name }) => name)
+    const legacy = columns.length > 0 && !columns.includes('route')
     if (legacy) db.exec('ALTER TABLE messages RENAME TO legacy_messages; ALTER TABLE attempts RENAME TO legacy_attempts;')
     db.exec(`
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -32,13 +43,47 @@ function prepareSchema(db) {
         status TEXT NOT NULL CHECK (status IN ('queued', 'deferred', 'processing', 'delivered', 'unconfirmed')),
         payload TEXT NOT NULL,
         update_key TEXT,
+        queued_at_ms INTEGER,
         PRIMARY KEY (message_id, route)
       );
       CREATE INDEX IF NOT EXISTS messages_route_status ON messages (route, status);
       CREATE INDEX IF NOT EXISTS messages_route_update_status ON messages (route, update_key, status);
       CREATE TABLE IF NOT EXISTS attempts (route TEXT NOT NULL, at_ms INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS attempts_route_at_ms ON attempts (route, at_ms);
+      CREATE TABLE IF NOT EXISTS verification_batches (
+        id INTEGER PRIMARY KEY,
+        route TEXT NOT NULL,
+        automation_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        coverage_from_ms INTEGER NOT NULL,
+        next_check_ms INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'held', 'delivered', 'failed')),
+        resent INTEGER NOT NULL DEFAULT 0 CHECK (resent IN (0, 1)),
+        orca_message_id TEXT,
+        orca_request_id TEXT,
+        orca_input TEXT,
+        orca_receipt TEXT
+      );
+      CREATE INDEX IF NOT EXISTS verification_route_due ON verification_batches (route, status, next_check_ms);
+      CREATE TABLE IF NOT EXISTS delivery_resolutions (
+        route TEXT NOT NULL, message_id TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('verified','closed')),
+        actor TEXT NOT NULL, at_ms INTEGER NOT NULL, note TEXT NOT NULL,
+        PRIMARY KEY (route, message_id)
+      );
+      ${subscriptionSchema}
     `)
+    if (!db.prepare('PRAGMA table_info(verification_batches)').all().some(({ name }) => name === 'review_until_ms')) {
+      db.exec(`ALTER TABLE verification_batches ADD COLUMN review_until_ms INTEGER;
+        UPDATE verification_batches SET review_until_ms = next_check_ms + ${HOUR_MS} WHERE status='failed' AND resent=1;`)
+    }
+    const verificationColumns = db.prepare('PRAGMA table_info(verification_batches)').all().map(({ name }) => name)
+    for (const column of ['orca_message_id', 'orca_request_id', 'orca_input', 'orca_receipt']) {
+      if (!verificationColumns.includes(column)) db.exec(`ALTER TABLE verification_batches ADD COLUMN ${column} TEXT`)
+    }
+    if (columns.length && !legacy && !columns.includes('queued_at_ms')) {
+      db.exec('ALTER TABLE messages ADD COLUMN queued_at_ms INTEGER;')
+    }
     if (legacy) db.exec(`
       INSERT INTO seen_messages SELECT message_id FROM legacy_messages;
       INSERT INTO messages (message_id, route, status, payload, update_key)
@@ -47,6 +92,10 @@ function prepareSchema(db) {
       INSERT INTO attempts (route, at_ms) SELECT 'default', at_ms FROM legacy_attempts;
       DROP TABLE legacy_messages;
       DROP TABLE legacy_attempts;
+    `)
+    if (!columns.includes('verification_id')) db.exec(`
+      ALTER TABLE messages ADD COLUMN verification_id INTEGER;
+      CREATE INDEX messages_verification ON messages (verification_id);
     `)
   })
 }
@@ -76,10 +125,12 @@ export function lockConfiguration(directory) {
 export function openState(directory, writable = false, acquireLock = writable) {
   const path = join(directory, 'state.sqlite')
   if (!writable && !existsSync(path)) return null
+  if (writable && !acquireLock) mkdirSync(directory, { recursive: true })
   const lock = acquireLock ? lockRunner(directory) : null
   let db
   try {
     db = new DatabaseSync(path, { readOnly: !writable })
+    db.exec('PRAGMA busy_timeout = 5000')
     if (writable) {
       db.exec('PRAGMA synchronous = FULL')
       prepareSchema(db)
@@ -90,22 +141,93 @@ export function openState(directory, writable = false, acquireLock = writable) {
     throw error
   }
 
-  const legacy = !writable && !db.prepare('PRAGMA table_info(messages)').all().some(({ name }) => name === 'route')
+  const columns = db.prepare('PRAGMA table_info(messages)').all().map(({ name }) => name)
+  const legacy = !writable && !columns.includes('route')
+  const subscriptions = createSubscriptionStore(db, transaction, Boolean(db.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'subscriptions'").get()))
+  const supportsVerification = columns.includes('verification_id')
+  const verificationColumns = supportsVerification ?
+    db.prepare('PRAGMA table_info(verification_batches)').all().map(({ name }) => name) : []
+  const hasAudit = Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='delivery_resolutions'").get())
+  // Verified rows already have status 'delivered'. The audit overrides the
+  // legacy 'unconfirmed' value only for messages explicitly closed by a person.
+  const excludeClosed = hasAudit ? `AND NOT EXISTS (SELECT 1 FROM delivery_resolutions a
+    WHERE a.route=m.route AND a.message_id=m.message_id AND a.outcome='closed')` : ''
+  const queuedTime = columns.includes('queued_at_ms') ? 'm.queued_at_ms' : 'NULL'
   const selectMeta = db.prepare('SELECT value FROM meta WHERE key = ?')
   const selectMessage = db.prepare(`SELECT 1 FROM ${legacy ? 'messages' : 'seen_messages'} WHERE message_id = ?`)
   const countStatuses = db.prepare(`
-    SELECT status, count(*) AS count FROM messages
-    WHERE ${legacy ? "? = 'default'" : 'route = ?'} GROUP BY status
+    SELECT status, count(*) AS count FROM messages m
+    WHERE ${legacy ? "? = 'default'" : 'route = ?'} ${excludeClosed} GROUP BY status
   `)
   const countAttempts = db.prepare(`
     SELECT count(*) AS count FROM attempts WHERE ${legacy ? "? = 'default'" : 'route = ?'} AND at_ms > ?
   `)
-  const get = (key) => JSON.parse(selectMeta.get(key)?.value ?? 'null')
+  const get = (key) => parseStateJson(selectMeta.get(key)?.value ?? 'null')
   const set = (key, value) => {
     db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, JSON.stringify(value))
   }
+  function attachBatch(route, { automationId, payload, from, nextCheck, status = 'pending' }, events) {
+    const { lastInsertRowid } = db.prepare(`
+      INSERT INTO verification_batches (route, automation_id, payload, coverage_from_ms, next_check_ms, status)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(route, automationId, JSON.stringify(payload), from, nextCheck, status)
+    const attach = db.prepare(`
+      UPDATE messages SET verification_id = ? WHERE route = ? AND message_id = ? AND verification_id IS NULL
+    `)
+    for (const event of events) {
+      if (!attach.run(lastInsertRowid, route, event.message_id).changes) throw new StateError('消息已属于一个核实批次。')
+    }
+    return lastInsertRowid
+  }
+  function batchFromRow(row) {
+    return {
+      id: row.id, automationId: row.automation_id, payload: parseStateJson(row.payload),
+      from: row.coverage_from_ms, nextCheck: row.next_check_ms, status: row.status, resent: Boolean(row.resent),
+      ...(row.orca_request_id && { orcaRequestId: row.orca_request_id, orcaInput: parseStateJson(row.orca_input) }),
+      events: db.prepare('SELECT message_id, payload FROM messages WHERE verification_id = ? ORDER BY rowid').all(row.id)
+        .map(({ message_id, payload }) => ({ ...parseStateJson(payload), message_id }))
+    }
+  }
+
+  function resolution(route, id) {
+    return hasAudit && db.prepare(`SELECT actor, outcome, at_ms, note FROM delivery_resolutions
+      WHERE route=? AND message_id=?`).get(route, id)
+  }
 
   return {
+    resolution,
+    orcaReceipt(route, id) {
+      if (!verificationColumns.includes('orca_message_id')) return
+      const receipt = verificationColumns.includes('orca_receipt') ? ', b.orca_receipt AS receipt' : ''
+      const row = db.prepare(`SELECT b.orca_message_id AS messageId${receipt} FROM messages m
+        JOIN verification_batches b ON m.verification_id=b.id WHERE m.route=? AND m.message_id=?`).get(route, id)
+      return row?.receipt ? parseStateJson(row.receipt) : row?.messageId ? { messageId: row.messageId } : undefined
+    },
+    resolutionCounts() {
+      return hasAudit ? db.prepare(`SELECT route, outcome, count(*) AS count FROM delivery_resolutions
+        GROUP BY route,outcome ORDER BY route,outcome`).all() : []
+    },
+    resolveFailure(route, id, outcome, actor, note, at, automatic = false) {
+      return transaction(db, () => {
+        const prior = resolution(route, id)
+        if (prior) {
+          if (automatic || (prior.outcome === outcome && prior.note === note)) return false
+          throw new StateError('此消息已有结案记录。')
+        }
+        const row = db.prepare(`SELECT b.id FROM messages m JOIN verification_batches b ON m.verification_id=b.id
+          WHERE m.route=? AND m.message_id=? AND m.status='unconfirmed' AND b.status='failed'`).get(route, id)
+        if (!row) throw new StateError('该路由没有这个待结案的失败消息。')
+        db.prepare('INSERT INTO delivery_resolutions(route,message_id,outcome,actor,at_ms,note) VALUES (?,?,?,?,?,?)')
+          .run(route, id, outcome, actor, at, note)
+        if (outcome === 'verified') {
+          db.prepare("UPDATE messages SET status='delivered' WHERE route=? AND message_id=?").run(route, id)
+          db.prepare(`UPDATE verification_batches SET status='delivered' WHERE id=? AND NOT EXISTS
+            (SELECT 1 FROM messages WHERE verification_id=? AND status!='delivered')`).run(row.id, row.id)
+        }
+        return true
+      })
+    },
     get,
     set,
     has: (id) => Boolean(selectMessage.get(id)),
@@ -136,55 +258,150 @@ export function openState(directory, writable = false, acquireLock = writable) {
         }
       })
     },
-    admit(events, time, checkpoints, matchRoutes) {
+    subscriptions,
+    admit(events, time, checkpoints, matchRoutes, queuedAt = null, subscriptionCheckpoints = []) {
       const see = db.prepare('INSERT OR IGNORE INTO seen_messages (message_id) VALUES (?)')
       const insert = db.prepare(`
-        INSERT INTO messages (message_id, route, status, payload, update_key) VALUES (?, ?, 'queued', ?, ?)
+        INSERT INTO messages (message_id, route, status, payload, update_key, queued_at_ms)
+        VALUES (?, ?, 'queued', ?, ?, ?)
       `)
       return transaction(db, () => {
         const unmatched = []
-        for (const { updateKey, ...event } of events) {
+        const at = queuedAt ?? Date.now()
+        const active = subscriptions.list(at)
+        for (const { updateKey, subscriptionOnly, senderOpenId, ...event } of events) {
+          const subscription = matchingSubscription(event, active)
+          if (!subscription && subscriptionOnly) continue
           if (!see.run(event.message_id).changes) continue
+          if (subscription) {
+            const type = subscription.kind === 'thread' && event.type === 'chat_update' ? 'thread_update' : event.type
+            subscriptions.enqueue(subscription.bot_id, {
+              ...event, type, sender_open_id: event.sender_open_id ?? senderOpenId
+            }, at + 1000)
+            continue
+          }
           const routes = matchRoutes(event)
           if (routes.length === 0) unmatched.push(event)
-          for (const route of routes) insert.run(event.message_id, route, JSON.stringify(event), updateKey ?? null)
+          for (const route of routes) insert.run(event.message_id, route, JSON.stringify(event), updateKey ?? null, queuedAt)
         }
         if (time !== undefined) set('cursor', time)
         for (const [key, value] of checkpoints) set(key, value)
+        if (subscriptionCheckpoints.length) subscriptions.advance(subscriptionCheckpoints)
         return unmatched
       })
     },
     settleInterrupted() {
       return db.prepare("UPDATE messages SET status = 'unconfirmed' WHERE status = 'processing'").run().changes
     },
+    settleInterruptedOrca() {
+      db.prepare(`UPDATE verification_batches SET status='failed', orca_input=NULL
+        WHERE status='pending' AND automation_id GLOB 'orca:*'
+        AND (orca_request_id IS NULL OR resent=1)
+        AND EXISTS (SELECT 1 FROM messages WHERE verification_id=verification_batches.id AND status='unconfirmed')`).run()
+    },
     counts(route = 'default') {
       const counts = { queued: 0, deferred: 0, processing: 0, delivered: 0, unconfirmed: 0 }
       for (const row of countStatuses.all(route)) counts[row.status] = row.count
       return counts
     },
-    pendingStats(route) {
-      const { count, deferred } = db.prepare(`
-        SELECT count(*) AS count, coalesce(sum(status = 'deferred'), 0) AS deferred
-        FROM messages WHERE route = ? AND update_key IS NULL AND status IN ('queued', 'deferred')
-      `).get(route)
-      return { count, deferred }
+    verificationCounts(route, now) {
+      const counts = { pending: 0, held: 0, resent: 0, resentUnconfirmed: 0, resendFailed: 0, stale: 0 }
+      const from = supportsVerification
+        ? 'messages m LEFT JOIN verification_batches b ON b.id = m.verification_id'
+        : 'messages m'
+      const verification = supportsVerification ? 'b.status AS phase, b.resent, b.coverage_from_ms AS started,' : ''
+      for (const row of db.prepare(`
+        SELECT m.status, ${verification} ${queuedTime} AS queued, json_extract(m.payload, '$.time') AS time
+        FROM ${from} WHERE ${legacy ? "? = 'default'" : 'm.route = ?'}
+          AND (m.status IN ('processing', 'unconfirmed')${supportsVerification ? ' OR b.resent = 1' : ''})
+          ${excludeClosed}
+      `).all(route)) {
+        if (row.resent && row.status === 'delivered') counts.resent += 1
+        if (row.resent && row.phase === 'pending') counts.resentUnconfirmed += 1
+        if (row.resent && row.phase === 'failed' && row.status !== 'delivered') counts.resendFailed += 1
+        if (!row.resent && row.phase === 'pending') counts.pending += 1
+        if (row.phase === 'held') counts.held += 1
+        const started = row.started ?? row.queued ?? Date.parse(row.time)
+        if (row.status !== 'delivered' && (!Number.isFinite(started) || started < now - 600_000)) counts.stale += 1
+      }
+      return counts
     },
-    pending(route, limit) {
-      return db.prepare(`
-        SELECT payload FROM messages WHERE route = ? AND update_key IS NULL AND status IN ('queued', 'deferred')
-        ORDER BY CASE status WHEN 'deferred' THEN 0 ELSE 1 END, rowid LIMIT ?
-      `).all(route, limit).map((row) => JSON.parse(row.payload))
+    adoptInterrupted(route, automationId, now, makePayload) {
+      transaction(db, () => {
+        const rows = db.prepare(`
+          SELECT message_id, payload, queued_at_ms FROM messages
+          WHERE route = ? AND status = 'unconfirmed' AND verification_id IS NULL
+        `).all(route)
+        for (const { message_id, payload, queued_at_ms } of rows) {
+          const event = { ...parseStateJson(payload), message_id }
+          const from = queued_at_ms ?? Date.parse(event.time)
+          if (Number.isFinite(from)) attachBatch(route, {
+            automationId, payload: makePayload(event), from, nextCheck: Math.max(now, from + VERIFY_DELAY_MS)
+          }, [event])
+        }
+      })
     },
-    pendingUpdateKeys(route) {
-      return db.prepare(`
-        SELECT update_key FROM messages WHERE route = ? AND update_key IS NOT NULL AND status IN ('queued', 'deferred')
-        GROUP BY update_key ORDER BY min(rowid)
-      `).all(route).map(({ update_key }) => update_key)
+    selectLegacyReplay(route, rowIds) {
+      const verification = supportsVerification ? ', verification_id' : ''
+      const select = db.prepare(`
+        SELECT status, payload, ${queuedTime} AS queued_at_ms${verification} FROM messages m
+        WHERE ${legacy ? "? = 'default'" : 'route = ?'} AND rowid = ?
+      `)
+      return rowIds.map((rowId) => {
+        const row = select.get(route, rowId)
+        if (!row || !['processing', 'unconfirmed'].includes(row.status)) {
+          throw new StateError('所选消息有缺失或已离开待确认状态。')
+        }
+        return { event: parseStateJson(row.payload), queuedAt: row.queued_at_ms, batchId: row.verification_id }
+      })
     },
-    pendingUpdate(route, key) {
+    holdReplay(route, info, rows) {
+      return transaction(db, () => {
+        const attached = [...new Set(rows.map(({ batchId }) => batchId ?? null))]
+        if (attached.length === 1 && attached[0] === null) {
+          return attachBatch(route, { ...info, status: 'held' }, rows.map(({ event }) => event))
+        }
+        if (attached.length === 1 && attached[0] !== null) {
+          const row = db.prepare("SELECT * FROM verification_batches WHERE id = ? AND status = 'held'").get(attached[0])
+          if (row && row.automation_id === info.automationId && batchFromRow(row).events.length === rows.length) return row.id
+        }
+        throw new StateError('所选消息已属于其他核实或补投批次。')
+      })
+    },
+    dueBatches(route, automationId, now) {
       return db.prepare(`
-        SELECT payload FROM messages WHERE route = ? AND update_key = ? AND status IN ('queued', 'deferred')
-      `).all(route, key).map(({ payload }) => JSON.parse(payload))
+        SELECT b.* FROM verification_batches b WHERE route = ? AND automation_id = ? AND status = 'pending'
+          AND next_check_ms <= ? AND NOT EXISTS (
+            SELECT 1 FROM messages WHERE verification_id = b.id AND status = 'processing'
+          ) ORDER BY next_check_ms, id
+      `).all(route, automationId, now).map(batchFromRow)
+    },
+    lateBatches(route, automationId, now) {
+      return db.prepare(`SELECT b.id,m.message_id,MIN(COALESCE(m.queued_at_ms,b.coverage_from_ms),b.coverage_from_ms) AS 'from'
+        FROM verification_batches b JOIN messages m ON m.verification_id=b.id
+        WHERE b.route=? AND b.automation_id=? AND b.status='failed' AND b.resent=1
+        AND b.next_check_ms<=? AND b.review_until_ms>=? AND m.status='unconfirmed' ${excludeClosed}
+        ORDER BY b.next_check_ms,b.id`).all(route, automationId, now, now)
+    },
+    deferLateCheck(id, next) {
+      db.prepare("UPDATE verification_batches SET next_check_ms=? WHERE id=? AND status='failed'").run(next, id)
+    },
+    heldBatch(id) {
+      const row = db.prepare("SELECT * FROM verification_batches WHERE id = ? AND status = 'held'").get(id)
+      if (!row) throw new StateError('所选批次没有保留为一次性补投。')
+      return batchFromRow(row)
+    },
+    deferVerification(id, nextCheck) {
+      db.prepare("UPDATE verification_batches SET next_check_ms = ? WHERE id = ? AND status = 'pending'").run(nextCheck, id)
+    },
+    pending(route) {
+      return db.prepare(`
+        SELECT payload, queued_at_ms, status FROM messages
+        WHERE route = ? AND status IN ('queued', 'deferred') ORDER BY rowid
+      `).all(route).map(({ payload, queued_at_ms, status }) => ({
+        event: parseStateJson(payload), queuedAt: queued_at_ms,
+        deferred: status === 'deferred'
+      }))
     },
     defer(route) {
       return db.prepare("UPDATE messages SET status = 'deferred' WHERE route = ? AND status = 'queued'").run(route).changes
@@ -192,7 +409,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
     attempts(now, route = 'default') {
       return countAttempts.get(route, now - HOUR_MS).count
     },
-    beginAttempt(now, events, limit, first, route = 'default') {
+    beginAttempt(now, events, limit, first, route = 'default', verification) {
       return transaction(db, () => {
         if (countAttempts.get(route, now - HOUR_MS).count >= limit) return false
         if (first) {
@@ -203,18 +420,60 @@ export function openState(directory, writable = false, acquireLock = writable) {
           for (const event of events) {
             if (!begin.run(event.message_id, route).changes) throw new StateError('消息已经进入投递流程。')
           }
+          if (verification) attachBatch(route, { ...verification, from: now, nextCheck: now + VERIFY_DELAY_MS }, events)
+        } else if (verification) {
+          db.prepare(`
+            UPDATE verification_batches SET coverage_from_ms = ?, next_check_ms = ?
+            WHERE id = (SELECT verification_id FROM messages WHERE route = ? AND message_id = ?)
+          `).run(now, now + VERIFY_DELAY_MS, route, events[0].message_id)
         }
         db.prepare('INSERT INTO attempts (route, at_ms) VALUES (?, ?)').run(route, now)
         return true
       })
     },
-    beginLoginExpiryNotice(now, limit, route, expiry, id, payload) {
+    beginReplay(now, route, batch, limit) {
+      return transaction(db, () => {
+        if (countAttempts.get(route, now - HOUR_MS).count >= limit) return false
+        const result = db.prepare(`
+          UPDATE verification_batches SET status = 'pending', resent = 1, coverage_from_ms = ?, next_check_ms = ?
+          WHERE id = ? AND route = ? AND status = ? AND resent = 0
+        `).run(now, now + VERIFY_DELAY_MS, batch.id, route, batch.status)
+        if (!result.changes) return false
+        db.prepare("UPDATE messages SET status = 'processing' WHERE verification_id = ?").run(batch.id)
+        db.prepare('INSERT INTO attempts (route, at_ms) VALUES (?, ?)').run(route, now)
+        return true
+      })
+    },
+    prepareOrcaAttempt(route, event, input) {
+      const result = db.prepare(`UPDATE verification_batches SET orca_input=?
+        WHERE status='pending' AND id=(SELECT verification_id FROM messages WHERE route=? AND message_id=?)`)
+        .run(JSON.stringify(input), route, event.message_id)
+      if (!result.changes) throw new StateError('缺少 Orca 在途投递记录。')
+    },
+    failVerification(route, event, ambiguous, nextCheck, orcaResult) {
+      transaction(db, () => {
+        const { verification_id: id } = db.prepare('SELECT verification_id FROM messages WHERE route = ? AND message_id = ?')
+          .get(route, event.message_id)
+        if (!id) return
+        db.prepare("UPDATE messages SET status = 'unconfirmed' WHERE verification_id = ? AND status = 'processing'").run(id)
+        db.prepare(`UPDATE verification_batches SET status = ?, next_check_ms = ?,
+          review_until_ms=CASE WHEN ? AND resent=1 THEN ? ELSE NULL END WHERE id=?`)
+          .run(ambiguous ? 'pending' : 'failed', nextCheck, Number(!ambiguous), nextCheck + HOUR_MS, id)
+        if (orcaResult) db.prepare(`UPDATE verification_batches
+          SET orca_request_id=COALESCE(?,orca_request_id), orca_input=CASE WHEN ? THEN orca_input END WHERE id=?`)
+          .run(orcaResult.requestId ?? null, Number(ambiguous), id)
+      })
+    },
+    beginLoginExpiryNotice(now, limit, route, expiry, id, payload, automationId) {
       return transaction(db, () => {
         if ((route === 'default' && expiry.attempted) || countAttempts.get(route, now - HOUR_MS).count >= limit) return false
         const result = db.prepare(`
           INSERT OR IGNORE INTO messages (message_id, route, status, payload) VALUES (?, ?, 'processing', ?)
         `).run(id, route, JSON.stringify(payload))
         if (!result.changes) return false
+        if (automationId) attachBatch(route, {
+          automationId, payload, from: now, nextCheck: now + VERIFY_DELAY_MS
+        }, [{ message_id: id }])
         db.prepare('INSERT INTO attempts (route, at_ms) VALUES (?, ?)').run(route, now)
         return true
       })
@@ -222,15 +481,24 @@ export function openState(directory, writable = false, acquireLock = writable) {
     clearOldAttempts(now) {
       db.prepare('DELETE FROM attempts WHERE at_ms <= ?').run(now - HOUR_MS)
     },
-    deliver(route, deliveredAt, events, deliveryCheckpoints) {
+    deliver(route, deliveredAt, events, deliveryCheckpoints, orcaReceipt) {
       const alreadyDelivered = db.prepare("SELECT 1 FROM messages WHERE message_id = ? AND status = 'delivered' LIMIT 1")
       const finish = db.prepare(`
-        UPDATE messages SET status = 'delivered' WHERE message_id = ? AND route = ? AND status = 'processing'
+        UPDATE messages SET status = 'delivered' WHERE message_id = ? AND route = ? AND status IN ('processing', 'unconfirmed')
+      `)
+      const finishBatch = db.prepare(`
+        UPDATE verification_batches SET status = 'delivered'
+        WHERE id = (SELECT verification_id FROM messages WHERE message_id = ? AND route = ?)
       `)
       transaction(db, () => {
         const firstDeliveries = deliveryCheckpoints && events.filter(({ message_id, type }) =>
           type !== 'mentioned' || !alreadyDelivered.get(message_id))
         for (const event of events) finish.run(event.message_id, route)
+        finishBatch.run(events[0].message_id, route)
+        if (orcaReceipt) db.prepare(`UPDATE verification_batches
+          SET orca_message_id=?, orca_request_id=?, orca_receipt=?, orca_input=NULL
+          WHERE id=(SELECT verification_id FROM messages WHERE message_id=? AND route=?)`)
+          .run(orcaReceipt.messageId ?? null, orcaReceipt.requestId, JSON.stringify(orcaReceipt), events[0].message_id, route)
         const checkpoints = firstDeliveries?.length ? deliveryCheckpoints(firstDeliveries, deliveredAt) : []
         for (const [key, value] of checkpoints) set(key, value)
         set(`lastDelivery:${route}`, new Date(deliveredAt).toISOString())

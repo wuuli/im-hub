@@ -1,56 +1,106 @@
-# Lark Orca Bridge · 飞书 → Orca 小桥
+# IM Hub
+
+## npm 包、数据目录和 MCP
+
+包名 `@wuuli/im-hub`，需要 Node 22.13 或更高的 22.x 版本。运行 `npm install --global @wuuli/im-hub` 安装正式版，从 PATH 使用下文的命令。全局安装时可用 `npm root -g` 查找 `@wuuli/im-hub` 包目录。局部安装时，包目录为 `<安装目录>/node_modules/@wuuli/im-hub`，三个命令在相邻的 `node_modules/.bin/`。
+
+`im-hub` 用于配置和日常操作。`im-hub-daemon` 运行前台服务，计划任务使用 `--scheduled`。`im-hub-mcp` 使用 stdio，握手名称为 `im-hub`。运行日志使用 `[im-hub]` 前缀。Windows MCP 客户端可将 `command` 设为 Node 可执行文件绝对路径，`args` 设为仅含已安装包 `mcp.mjs` 绝对路径的数组。三个入口共用数据目录，MCP 客户端需使用同一系统用户。在外部客户端可用 `bot` 参数显式指定现有 Orca bot。
+
+| MCP 工具 | `im-hub` 命令 | 返回或操作 |
+| --- | --- | --- |
+| `wake` | `wake <UUID> [--bot <bot>]` | 登记固定会话自动化 |
+| `sub` | `sub <目标> --until <时间> [--types <类型,...>] [--note <备注>] [--bot <bot>]` | 验证权限并登记订阅 |
+| `subs` | `subs [--bot <bot>]` | 列出有效订阅 |
+| `unsub` | `unsub <编号> [--bot <bot>]` | 取消订阅 |
+| `inbox` | `inbox [--bot <bot>]` | 领取并确认待取件 |
+| `read` | `read <消息编号...>` | 读取 1 至 50 个消息编号的正文 |
+| `context` | `context <群或话题编号>` | 最新 10 条上下文，按发送时间倒序 |
+| `find-chat` | `find-chat --query <关键词>` | 搜索用户可读群 |
+| `status` | `status` | 查看路由、订阅、游标、登录和任务 |
+| `doctor` | `doctor --json` | 逐项报告，包括包、版本、通道、更新结果和 MCP |
+| `ack-update` | `ack-update` | 确认并清除回退告警 |
+| `reconcile` | `reconcile <完整消息编号> --route <路由> --verified <证据>` 或 `--closed <原因>` | 逐条登记已核实送达或人工结案 |
+
+### 投递对账
+
+补投判定失败后，服务继续查询对应 Orca 自动化的运行历史 60 分钟，约每分钟一次。即使同批只有一条消息出现了迟到的运行记录，也会只给命中的消息登记已核实送达和建档时间。这个阶段只查询证据。复核期按失败时间计算，重启后沿用原截止时间。仍缺少证据的消息继续出现在 `doctor` 中。
+
+人工处理时，先核对路由、完整消息编号及证据。确认已经收到用 `--verified` 并注明证据来源及时间；确认无需投递用 `--closed` 并注明原因。命令只接受已判定失败且未结案的单条消息。每个路由和消息组合保留首份决定、操作时间、证据或原因，以及本机系统账号的稳定化名。自动复核的操作者记为 `im-hub`。相同决定和说明重复执行可安全重试。说明中请勿写入姓名、正文、凭据或链接。
+
+`im-hub status` 显示各路由的两类结案数；`im-hub status <完整消息编号> --route <路由>` 可查看该条的审计记录。MCP 的 `status` 使用 `target` 和 `route`，`reconcile` 在这两项之外再传 `verified` 或 `closed`。人工结案不计入已送达。同批其他消息继续独立核实。旧程序能打开升级后的数据库，但不会解释新增的人工结案记录，回退旧版后其 doctor 可能重新显示旧告警。
+
+CLI 与 MCP 的 `read` 和 `context` 只向调用者返回正文。请在本机受信任客户端处理这些结果。安装、剪贴板、批量补投和持续运行仍由本机管理命令处理。
+
+### 数据与旧仓库迁移
+
+Windows 固定目录为 `%LOCALAPPDATA%\im-hub`。其他系统使用 `$XDG_DATA_HOME/im-hub`，缺省为 `~/.local/share/im-hub`。`IM_HUB_HOME` 可指定绝对路径，未设置时兼容 `FEISHU_BRIDGE_HOME`。目录中有 `config.local.json`、`.bridge/state.sqlite`、`.bridge/bridge.log`、轮转日志和锁文件。安装记录 `installation.json` 和候选代码 `releases/` 独立于业务数据。更新、安装和卸载计划任务均保留业务数据。按系统用户限制该目录的访问权限。
+
+以下是批准切换后的操作顺序。先在包目录以外安装已验证 tarball，准备相同的 Node 和飞书 profile。检查旧 `status` 中各路由的处理中计数，并让 bot 暂停取件、登记和配置写入。待在途请求结束，用 **旧仓库** 的 `uninstall-autostart.ps1` 停服务并移除旧看门狗。
+
+```powershell
+$old = (Get-Location).Path  # 从原仓库根目录执行
+$data = Join-Path $env:LOCALAPPDATA 'im-hub'
+# $pkg 是新安装的包目录绝对路径。
+node (Join-Path $pkg 'scripts\migrate.mjs') $old $data
+if ($LASTEXITCODE) { throw 'Migration incomplete' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts\install-autostart.ps1') -DataDirectory $data
+```
+
+迁移脚本可省略目标参数，此时使用 IM Hub 的数据目录。工具取得两端运行锁及配置锁，在同一卷移动原配置、SQLite 文件与 sidecar、当前及轮转日志。目标使用空目录，原文件通过重命名移动；遇到同名文件先停止。中断后保持两端服务停止，用同一组参数重试。首次迁移无需另行创建游标。原仓库的 CLI 会转到数据目录下 `installation/node_modules/@wuuli/im-hub` 中的已安装包。恢复 bot 操作后，检查新 `doctor`、游标、订阅计数和最近一轮。
+
+回滚时暂停 bot 操作，用**包内**卸载脚本停新任务，运行 `node <包目录>/scripts/migrate.mjs <数据目录> <旧仓库目录>` 移回包括切换后投递记录在内的最新业务数据。在切换前记录的旧版本检出中运行其旧安装脚本并恢复原 CLI 路径，检查旧 `doctor`。第 0 期沿用原业务库 schema。安装指针和候选代码留在包外数据目录。旧安装保留在主机上时，切换或回滚的服务中断预算约 1 至 2 分钟，取决于在途请求、任务计划程序及轮询间隔。
+
+### 自动更新
+
+`config.local.json` 可增加 `"update": {"enabled": true, "channel": "beta"}`。默认关闭，通道默认 `latest`。`latest` 通道查询正式版标签。`beta` 通道在 `beta` 和 `latest` 标签中选版本号较高的一个，只有一个标签时使用该标签。`registry` 省略时由本机 npm 配置解析。也可设置为受信任的 HTTPS registry，或离线 tarball 目录绝对路径。离线目录按 `<版本>.tgz` 命名包，用 `dist-tags.json` 将 `latest`、`beta` 映射为版本。凭据通过本机 npm 配置管理。
+
+服务在轮询结束时检查更新，每个通道完成一次查询后等待 24 小时。如果 Webhook 常规投递、核实补投或 Orca 叫醒在途，则推迟到下一轮。更新期间暂停新的投递，使用 npm 禁用安装脚本，在独立目录安装更高的版本。候选进程离线检查 Node、包名及版本、三个入口、核心模块、CLI 解析、MCP 握手和工具表、配置路由、SQLite 游标及订阅。通过后原子切换安装记录，守护进程释放锁后加载新版。新开的 CLI 和 MCP 会话使用同一版本；已有 MCP 会话重连后加载新版。
+
+候选自检失败时继续运行上一版。`doctor` 的 `update_result` 会显示如 `0.3.0 候选版本离线自检失败，已退回 0.2.0-beta.1。`，直到执行 `ack-update` 或下一次成功更新。读取更新源或安装失败也会在该项报告。旧版代码留在本机供核对，业务数据始终使用同一目录。
 
 ## 最快的方式：让你的 Orca bot 来配
 
 把这段话直接发给你的 Orca bot：
 
-> 请按 https://github.com/wuuli/lark-orca-bridge 仓库里的 AGENTS.md，把飞书小桥接到你自己身上。需要我在浏览器授权飞书或到 Orca 自动化卡片上点 Copy URL 时，再叫我。
+> 请按 已安装包里的 AGENTS.md，把飞书小桥接到你自己身上。需要我在浏览器授权飞书或到 Orca 自动化卡片上点 Copy URL 时，再叫我。
 
 Bot 会安装和配置小桥。点完 **Copy URL**，回复「已复制」即可。Webhook 地址留在本机剪贴板与本地配置中。
 
-Lark Orca Bridge runs locally and works with both Feishu and Lark. It wakes an Orca bot when someone mentions you, sends you a direct message, posts in a group you watch, or replies to a thread that previously mentioned you, and can route events to multiple Orca bots by type and chat. It sends only identifiers and navigation metadata to Orca through a webhook. The bot reads message text on your machine.
+小桥在 Windows 上使用 当前用户已有的 `lark-cli` 用户登录，每分钟搜索群聊或话题中点名 @当前用户的消息，以及发给 当前用户的私聊。小桥也会汇总指定群的新增消息，并跟进 @过 当前用户的话题。命中的事件通过 webhook 发送给所有符合路由规则的 Orca Bot。Webhook 只携带编号、时间、计数和定位链接。消息正文由 Bot 在本机按编号读取。
 
-小桥用你的飞书或 Lark 用户身份轮询消息，覆盖群聊或话题中点名 `@你`、收到的私聊、指定群聊的新消息，以及曾经 `@你` 的话题的新回复。小桥只读飞书，不发消息、评论或表情。正文留在本机，Webhook 只携带编号、时间、计数和定位链接。
+群聊或群话题消息只有在提及列表包含 当前用户的 open ID 时才会投递，本人发的消息也按此规则处理。只提及 `@所有人` 的消息、当前用户发出的私聊、机器人消息和已删除消息都会跳过。
 
-```text
-飞书 / Lark → lark-cli（用户身份轮询）→ 小桥（本机 SQLite 状态）
-     → Orca webhook（编号与定位元数据）→ Orca bot（在本机按编号读取正文）
-```
+小桥对飞书仅做只读搜索，不发送消息、评论或表情，也不改飞书登录、应用权限。程序可以手动运行，也可以随 Windows 用户登录在后台启动。小桥不开监听端口。文档评论在第二期处理。
 
-## 准备环境
+## 配置
 
-- Windows、macOS 或 Linux。仓库提供的登录自启脚本仅适用于 Windows。
-- Node.js 22.13.0 或更高的 22.x 版本。小桥没有需要安装的项目依赖。
-- 官方 `lark-cli` 的用户登录。安装方式见 [larksuite/cli](https://github.com/larksuite/cli)。若首次使用，先在终端完成应用配置和用户授权。
+使用 Node 22.13 或更高的 Node 22 版本，无需安装项目依赖。`lark-cli` 须已有 当前用户的用户登录及 `search:message`、`im:message:readonly`、`im:message.group_msg:get_as_user`、`im:message.p2p_msg:get_as_user` 权限。
 
-```sh
-lark-cli config init
-lark-cli auth login --scope "search:message im:message:readonly im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user"
-lark-cli auth status --json
-```
-
-应用也需要开通上述四项权限。已有用户配置时，沿用它并补齐缺少的授权。授权后，`auth status` 返回的 `identities.user.status` 应为 `ready`。
-
-## 配置 Orca webhook
-
-1. 在 Orca 中选择要唤醒的 bot，为它创建 webhook 自动化，粘贴 [自动化提示词](prompts/orca-bot.md)，然后从自动化卡片复制 webhook URL。让 bot 在安装了 `lark-cli` 且能读取同一用户配置的机器上运行。
-2. 在仓库根目录将 `config.example.json` 复制为 `config.local.json`。Windows PowerShell 用 `Copy-Item config.example.json config.local.json`，macOS 或 Linux 用 `cp config.example.json config.local.json`。
-3. 把复制的 URL 填入 `webhookUrl`。如需监听整个群聊，将用户身份能读取的群聊编号填入 `watchChats`。示例 JSON 的 `_说明` 可随文件复制，程序会忽略它。
-4. 从仓库根目录运行 `node cli.mjs status`。看到「路由 default 已配置」，并确认本地飞书登录为「有效」或「可续期」后，运行 `node cli.mjs run` 开始轮询。首轮建立游标，随后有新事件时才会唤醒 bot。
-
-小桥接受 `hooks.orca.dev`、`connector.orca.dev` 和 `connector.onorca.dev` 的 HTTPS 地址。Webhook URL 相当于密码，保存在已被 Git 忽略的 `config.local.json` 中。也可用 `ORCA_WEBHOOK_URL` 环境变量覆盖 `default` 路由的地址。
-
-默认每 60 秒轮询，可以通过 `intervalSeconds` 调整。程序从 Node 所在目录、`PATH` 和 Windows 的 NVM 安装目录查找 `lark-cli` 的 JavaScript 入口。找不到时，可用 `npm root -g` 查看 npm 的全局包目录，再把其中的 `@larksuite/cli/scripts/run.js` 的完整路径填入 `larkCliEntry`。使用其他用户配置时，把配置名称填入 `larkProfile`，并在 bot 提示词中使用同一配置。
-
-复制地址后也可运行 `node cli.mjs set-webhook --from-clipboard --clear-clipboard`，小桥会从 `config.example.json` 创建缺少的本地配置并写入地址。macOS 用系统剪贴板，Linux 需有 `wl-paste` / `wl-copy` 或 `xclip`。若退出码为 2，配置已保存，剪贴板清理可重试。
-
-## 多个 Bot
-
-为每个 Bot 创建一个 webhook 自动化，把各自的地址填进对应路由的 `webhookUrl`，再将示例群聊编号换成你的群聊编号。下面的 `alerts` 接收点名、私聊、合并提醒和登录失效提醒，`project` 接收指定群里的点名、群聊更新和话题更新。
+1. 在 Orca 里给 bot 建一个 webhook 自动化，粘贴 [自动化提示词](prompts/orca-bot.md)。
+2. 在自动化卡片上复制 URL，用 `im-hub set-webhook --from-clipboard --clear-clipboard` 写入数据目录的 `config.local.json`。运行 `im-hub status`，检查是否显示「路由 default 已配置」。
 
 ```json
 {
-  "watchChats": ["oc_testChat"],
+  "webhookUrl": "",
+  "intervalSeconds": 60
+}
+```
+
+把 Orca 复制的地址粘贴到 `webhookUrl` 的引号内。也可用 `ORCA_WEBHOOK_URL` 环境变量覆盖 `default` 路由的地址。使用 Orca 自动化卡片生成的 HTTPS 地址。URL 相当于密码，请保留在本地配置或环境变量中。
+
+`intervalSeconds` 可设为 5 至 3600 秒，默认 60 秒。小桥用 Node 直接执行 `lark-cli` 的 `scripts/run.js`，默认从 PATH 和 Windows NVM 中查找。如果入口不在这些位置，在 `config.local.json` 里设置 `larkCliEntry` 为 JS 入口的绝对路径。如果使用非默认的用户 profile，可设置 `larkProfile`。
+
+`im-hub set-webhook` 会从 `config.example.json` 创建缺少的本地配置并写入地址。macOS 用系统剪贴板，Linux 需有 `wl-paste` / `wl-copy` 或 `xclip`。若退出码为 2，配置已保存，剪贴板清理可重试。
+
+设置地址时可加 `--automation-id <UUID>`。已有路由用 `im-hub set-automation --route <名称> --automation-id <UUID>` 关联对应的 Orca 自动化，然后重启小桥。路由对象使用 `automationId`，顶层 `webhookUrl` 的旧配置使用 `defaultAutomationId`。Windows 默认使用 Orca 安装目录的 `orca.exe`，也可配置 `orcaCliEntry` 指向该可执行文件。
+
+## 多个 Bot
+
+在每个 Bot 中各建一个 webhook 自动化，把各自复制的地址填进对应路由的 `webhookUrl`。例如，`alerts` 收点名、私聊、合并提醒和登录失效，`project` 收指定群里的点名、群更新和话题更新。
+
+```json
+{
+  "watchChats": ["<群编号>"],
   "routes": [
     {
       "name": "alerts",
@@ -61,73 +111,135 @@ lark-cli auth status --json
       "name": "project",
       "webhookUrl": "",
       "types": ["mentioned", "chat_update", "thread_update"],
-      "chats": ["oc_testChat"]
+      "chats": ["<群编号>"]
     }
   ]
 }
 ```
 
-- `name` 必须唯一，只用小写字母、数字和连字符。省略 `types` 时接收全部事件类型，省略 `chats` 时接收任意群聊的事件。`login_expired` 等没有 `chat_id` 的事件只按类型匹配。
-- `watchChats` 指定小桥用你的账号查询哪些群聊的新消息。`routes[].chats` 按群聊筛选已查到的事件。同一事件可投递给所有匹配的 Bot。
-- 顶层 `webhookUrl` 会在 `routes` 末尾追加一条接收全部事件的 `default` 路由。升级时，已有的投递记录和配额会迁到 `default`。
-- 重启小桥后，用 `node cli.mjs status` 检查各路由的配置、事件类型、筛选群数、最近送达时间和投递计数。升级前的记录可能没有送达时间。
+- `name` 必须唯一，只用小写字母、数字和连字符。省略 `types` 时接收全部类型。省略 `chats` 时不限群。`login_expired` 等没有 `chat_id` 的事件只按类型匹配。
+- `watchChats` 指定小桥要查询哪些群，`routes[].chats` 筛选已经查到的事件。一次搜索结果可以同时送给多个 Bot。
+- 顶层 `webhookUrl` 对应接收全部事件的 `default` 路由，与 `routes` 同时填写时追加到末尾。已有的投递记录与配额自动迁到 `default`。
+- 重新启动小桥后，用 `im-hub status` 检查各路由的配置、类型、筛选群数、最近送达时间和投递计数。升级前的投递记录可能没有送达时间。
+
+## Orca bot 直投
+
+在 `config.local.json` 的 `routes` 中添加 `{"name":"default","orcaBot":"bot:<名称或 ID>"}`。每次新投递都会查询该 bot 当前的 Home。配置 `orcaChat` 可指定该 bot 的一个现有会话 UUID。直投路由也可设置 `types` 和 `chats`。在直投路由上启用 `includeOwnWatchedMessages` 可接收本人在监听群发的消息，默认只接收其他人发的消息。
+
+小桥用当前配置的飞书用户 profile 读取原文，将发送人、时间、原文和定位链接作为外部引用交给本机 Orca。直投每批最多 10 条，超长正文会标明截断。`orca agent send` 返回 Accepted 后，状态库记录 Orca 生成的 request ID 和回执。用 `im-hub status <消息编号> --route <名称>` 查看回执。若 Orca 报告结果未知并给出 request ID，小桥只对该请求重放核实。若未取得 request ID 或重放后仍缺回执，需核实 Orca 会话，再用 `reconcile` 登记结果。
+
+`im-hub doctor` 用只读命令检查 CLI 和目标。需要主动验收时，运行 `im-hub test-delivery --route <名称>`，向该 Orca 会话发送一条「投递测试，忽略即可」，并输出回执。
+
+## 监听群聊
+
+在 `config.local.json` 里添加 `"watchChats": ["oc_..."]`，填入当前用户身份能读取的群聊编号。重启小桥后，`im-hub status` 会显示配置中的群数。每个群第一次只记下起始游标，后续查询向前重叠约一分钟，按消息编号去重。
+
+| Webhook `type` | 触发条件 | 字段 |
+| --- | --- | --- |
+| `chat_update` | 配置中的群有新消息 | `chat_id`、`message_ids`、`count`、`first_time`、`last_time`、`link`，话题内消息另带 `thread_id` 或 `root_id` |
+| `thread_update` | 跟踪中的话题有新回复 | 与 `chat_update` 相同，带 `thread_id` 或 `root_id` |
+
+两类更新都会跳过本人、机器人、已撤回消息和已进入 `mentioned` 投递流程的消息。
+
+每条成功投递的 `mentioned` 会从投递时起跟踪所在话题 7 天。再次收到该话题的点名提醒时重新计时。默认最多跟踪 30 个话题，可通过 `maxTrackedTopics` 设置。超限时移除最早登记或续期的话题。配置内的群统一发送 `chat_update`。即使省略 `watchChats`，小桥仍会跟踪 @过 当前用户的话题。
+
+## Bot 自助订阅
+
+在运行小桥的 Windows 机器上，从 bot 自己的 Orca 会话完成下面的设置。小桥会把命中的新消息编号放进该 bot 的待取件，并调用本机 Orca 自动化唤醒固定会话。`webhook.call` 只用于创建自动化，地址留在 Orca。
+
+1. 建立固定的「飞书订阅」会话。把 `<bot>` 换成自己的 Orca bot 名称，执行以下命令。新会话就绪后，从列表里找到「飞书订阅」并记下它的 ID。保留这个会话供后续自动化运行。
+
+   ```powershell
+   orca orchestration send --to "bot:<bot>" --chat new --type question --subject "飞书订阅" --body "这是你处理飞书订阅的固定会话。请回复就绪，并保留本会话。"
+   orca bot chats --bot "<bot>"
+   ```
+
+2. 建立固定会话自动化。把 `<会话ID>` 换成刚查到的 ID，从创建结果记下自动化 UUID。
+
+   ```powershell
+   orca automations create --bot "<bot>" --name "飞书订阅" --on "webhook.call" --runs-in "chat:<会话ID>" --prompt "醒来先运行 im-hub inbox。按取件结果的 message_id 用 lark-cli 以 user 身份读取所需正文。飞书侧只读。请在这个 Orca 会话处理结果；不要向飞书发消息或回复。"
+   ```
+
+3. 登记自动化，再添加订阅。群使用 `oc_` ID 或群定位链接。话题使用 `omt_` ID、话题根消息的 `om_` ID 或话题定位链接。小桥以已登录的飞书用户身份验证读取权限。到期时间使用带时区的 ISO 8601 时间。
+
+   ```powershell
+   im-hub wake '<自动化UUID>'
+   im-hub sub '<群编号>' --until '<带时区的未来时间>' --types chat_update --note '关注群内新消息'
+   im-hub sub '<话题编号>' --until '<带时区的未来时间>' --types thread_update
+   im-hub subs
+   im-hub unsub <订阅编号>
+   ```
+
+   `--types` 支持逗号分隔的 `mentioned`、`chat_update`、`thread_update`，省略时全选。`chat_update` 在群订阅中包含来自群内话题的普通回复。续订同一个目标会更新类型、到期时间和备注。到期后，小桥会清理订阅，已入库的待取件仍可领取。
+
+4. 在固定会话里运行 `im-hub inbox` 取件。命令返回该 bot 的消息编号、类型、发送时间、发送人和定位链接，并同时确认送达。按编号用已配置的 lark-cli JS 入口执行 `im +messages-mget --as user --message-ids <消息编号> --no-reactions` 读正文。群或话题连发的消息会一起进入待取件，待取件批次领取前共用一次唤醒。Orca 失败会退避重试，成功叫醒后每隔 10 分钟还无人领取才再次叫醒，最多叫醒 3 次。`status` 和 `doctor` 会列出订阅和投递告警。
+
+小桥优先匹配话题，其次匹配群。同一级别有多个匹配时，最早登记的一条生效。其余消息按已有 Webhook 路由处理。修复叫醒设置后可以重新运行 `wake` 恢复积压批次的叫醒。
+
+Mac 上的 bot 请把群或话题的链接或 ID、消息类型、到期时间、备注和目标会话发给 `负责代订的 Windows bot` 代订。Windows 代办命令可用 `--bot "<bot 名称或 ID>"` 指定对象，登记时须通过本机 Orca 的 bot 与固定会话校验。
+
+## 连发合并
+
+消息先入库，再按路由、事件类型和会话分别等候投递。私聊用 `chat_id`，群聊用 `chat_id` 加 `thread_id` 或回复链的 `root_id`，普通群消息只用 `chat_id`。每批到达静默时限、最长等待时限或条数上限时开始投递。配置写在 `config.local.json`，重启后生效。
+
+| 配置 | 默认值 | 含义 |
+| --- | --- | --- |
+| `batchQuietSeconds` | 75 | 从同批最后一条入库起等候的秒数，允许 0。默认覆盖相邻的 60 秒查询轮次。 |
+| `batchMaxWaitSeconds` | 90 | 从同批第一条入库起等候的秒数，须至少等于静默秒数。两项时间配置上限均为 3600 秒。 |
+| `batchMaxMessages` | 10 | 常规批次的条数上限，可设 1 至 50。更大的积压分批发出。 |
+
+群和话题更新，以及多条点名或私聊，都会带齐 `message_ids`、`count`、首尾消息发送时间 `first_time` 和 `last_time`，以及定位消息或会话的 `link`。多条点名或私聊另带 `messages`，每项保留单条事件的元数据。接收 `overflow` 的路由用旧提示词已支持的 `type: "overflow"` 投递这类合并，并提供原类型 `event_type`。只接收原类型的路由保留 `type` 和原来的顶层单条字段，使用新版提示词逐条读取 `message_ids`。常规单条点名或私聊仍使用原单条结构。
+
+## 运行
+
+安装包后可在任意目录执行以下命令。Node 22 可能显示内置 SQLite 的 `ExperimentalWarning`。
+
+| 命令 | 行为 |
+| --- | --- |
+| `im-hub --once --dry-run` | 预览一轮 @我与私聊搜索，条目只打印消息编号、发送者 open ID 和发送时间。首次预览输出临时游标，磁盘状态不变。 |
+| `im-hub --once --dry-run --since <临时游标>` | 用首次预览输出的 ISO 8601 时间再查一轮。适合在首次真实运行前验证只读搜索。 |
+| `im-hub --once` | 配好投递路由后执行一轮，并等候当下可用配额内的批次。首次只设游标，下一轮起可投递。未配置路由时等同预览。 |
+| `im-hub run` | 前台循环，Ctrl+C 停止。未配置投递路由时在内存中推进预览游标。 |
+| `im-hub status` | 查看后台任务、最后一轮、游标、登录、监听群数、跟踪话题数，以及各路由的配置和投递状态。 |
+| `im-hub doctor [--json]` | 只读检查 Node、飞书登录和权限、配置、路由格式、待核实和补投状态、监听群、后台任务、看门狗、最近一轮，以及日志里最近 24 小时的意外错误次数。超时未结投递或近期意外错误会发出警告并返回退出码 1。 |
+| `im-hub find-chat --query "<群名关键词>"` | 用 `im:chat:read` 搜索可见的群，显示候选群编号、名称和人数。 |
+| `im-hub add-chat <群编号或定位链接> [--route <名称>]` | 验证能读到群后加入 `watchChats`，也可加入指定路由的群筛选。 |
+| `im-hub remove-chat <群编号或定位链接>` | 从 `watchChats` 和路由群筛选移除对应群。 |
+
+每轮从上次游标向前多查 60 秒，首次游标以前的消息跳过。@我与私聊搜索常规各查一页，`--once` 各最多查三页。窗口内的分页读完后推进对应游标，分页凭据保留在内存。查询超时会保留受影响的游标，后续轮次补读并按消息编号去重。群和话题轮流查询，每轮的飞书搜索、详情和列表请求合计最多 20 次。日志记录每轮请求数，以及每次 CLI 调用的操作、耗时、退出码、结果和该操作的连续失败次数。
+
+## Windows 登录时启动
+
+配置好投递路由后，从包目录在当前用户的 PowerShell 运行以下任一命令，无需管理员权限。安装脚本会为 Orca bot 路由写入 `orcaCliEntry` 的绝对路径。可通过 `-NodePath` 指定 Node 22 的绝对路径。
+
+| 操作 | 命令 |
+| --- | --- |
+| 安装并立即启动 | `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1` |
+| 停止并卸载 | `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1` |
+
+任务名为 `FeishuAtMeBridge`，在当前用户登录时无窗口启动，按配置间隔轮询，默认每分钟一次。看门狗每 5 分钟触发一次，已有实例运行时 Windows 会忽略该次启动。计划任务还配置了最多三次失败重试，间隔一分钟。任务运行时再次手动执行 `im-hub run` 会提示「小桥已在运行」。
+
+## 状态与登录失效
+
+- `.bridge/state.sqlite` 记录游标、话题跟踪期限、最后一轮时间、登录检查结果、各消息的入库时间及投递状态和近一小时的请求时间。`.bridge/runner.sqlite` 用于限制同一状态目录同时只有一个运行进程。`.bridge/bridge.log` 达到约 5 MiB 时轮转为 `bridge.log.1`，保留一份旧日志。整个 `.bridge/` 已加入 `.gitignore`。
+- `run` 把意外异常的脱敏详情写入日志，轮询连续 5 轮遇到意外异常时以非零退出码停止。运行锁冲突和状态库错误会立即退出。
+- 按 `message_id` 去重。搜索结果、各路由的投递记录和游标同时落盘。每次请求前先记为「处理中」并计入该路由配额，收到 HTTP 成功响应后标「已送达」。`postTimeoutSeconds` 默认 20 秒，可以设为 1 至 45 秒。每次常规投递最多运行 60 秒，同一路由最多同时投递 3 个会话批次。
+- `mentioned`、`direct_message` 和 `overflow` 遇到 HTTP 429 或明确未能建立的连接时，在配额与投递时间允许时按 0.5 秒、1 秒的间隔最多重试两次，接受最长 4 秒的 `Retry-After`。`chat_update` 和 `thread_update` 每批常规尝试一次。
+- 配有自动化 ID 的路由会将 HTTP 408、5xx、超时、连接中断和重启遗留批次列为待核实。约 60 秒后独立查询 Orca 运行记录，一次查询最多 35 秒。找到整个批次时更新送达时间和检查点，只有记录覆盖投递时间且全部编号均未出现时才补投一次。查询失败、记录覆盖不足或只找到部分编号时约 60 秒后再查。补投后结果仍不明时继续核实，第二次确认未送达时留给人工处理。未配置自动化 ID 的路由需人工核对。
+- 每条路由在任意滚动一小时内最多发起 150 次请求，含失败和重试。接近限额时，接收 `overflow` 的路由可在同一会话及同一事件类型内一次附最多 50 条编号。配额用尽时暂缓尚未尝试的消息，配额释放后继续投递。
+- `run` 检测到飞书登录失效时会暂停搜索，记录状态，并向接收 `login_expired` 的每条路由尝试发送提醒，负载仅含 `type` 和 `time`。跨进程重启沿用同一次失效的投递记录。之后每 10 分钟复查。登录恢复后小桥会记下恢复时间并继续搜索。
+
+需要一次性补投一组旧点名或私聊时，使用 `im-hub resend-old --route <名称> --rows <本地数据库行号,...>`。先用 `--dry-run` 查看条数、类型和首尾时间。升级前已知要保留的旧消息，可以在停任务时用 `--hold` 预留为同一批。任务运行期间用 `--check` 只读核实记录覆盖和命中数。实际补投需要暂停任务以取得写入锁，命令会先再次核实，符合条件时才发送一个 `resent: true` 的 `overflow`；之后启动任务继续核实可能不明的结果。
 
 ## Orca 自动化提示词
 
 自动化使用 [prompts/orca-bot.md](prompts/orca-bot.md) 的完整内容。
 
-## 运行命令
+## 开发者
 
-| 命令 | 行为 |
-| --- | --- |
-| `node cli.mjs --once --dry-run` | 用只读预览初始化临时游标，或用已有游标查一轮。只显示编号和时间，不投递。 |
-| `node cli.mjs --once --dry-run --since <ISO 8601 时间>` | 从指定时间预览一轮。可用前一条命令输出的临时游标。 |
-| `node cli.mjs --once` | 执行一轮。首次建立游标，之后可投递。未配置 webhook 时只预览。 |
-| `node cli.mjs run` | 前台轮询，按 Ctrl+C 停止。未配置 webhook 时只预览，游标在内存中推进。 |
-| `node cli.mjs status` | 查看 Windows 自启任务、上轮时间、游标、监听群和话题、登录状态，以及各路由的配置和投递状态。 |
-| `node cli.mjs doctor [--json]` | 只读检查 Node、飞书登录和权限、配置、路由格式、监听群、后台任务和最近一轮。检查未通过时退出码为 1。 |
-| `node cli.mjs find-chat --query "<群名关键词>"` | 用 `im:chat:read` 搜索可见的群，显示候选群编号、名称和人数。 |
-| `node cli.mjs add-chat <群编号或定位链接> [--route <名称>]` | 验证能读到群后加入 `watchChats`，也可加入指定路由的群筛选。 |
-| `node cli.mjs remove-chat <群编号或定位链接>` | 从 `watchChats` 和路由群筛选移除对应群。 |
-| `npm test` | 用模拟的飞书响应、webhook 和本地临时状态运行测试。 |
+在源码根目录运行 `npm test` 执行全量测试，运行 `npm pack --dry-run` 检查打包文件。源码无需安装依赖，可用 `node cli.mjs` 代替 `im-hub`，也可用 `node mcp.mjs` 和 `node daemon.mjs` 直接运行对应入口。
 
-Node 22 可能输出内置 SQLite 的 `ExperimentalWarning`。
+## 下一步
 
-## 消息与话题
-
-| 事件 | 触发条件 |
-| --- | --- |
-| `mentioned` | 群聊或话题的提及列表直接包含你的账号。仅 `@所有人` 会跳过。 |
-| `direct_message` | 他人给你发来私聊。 |
-| `chat_update` | `watchChats` 中的群聊有新消息，每群每轮合并一批。 |
-| `thread_update` | 已跟踪的话题有新回复，每话题每轮合并一批。若该群设了群聊监听，回复并入群聊更新。 |
-| `overflow` | 接近投递配额时合并点名和私聊，每次最多携带 50 个消息编号。 |
-| `login_expired` | 小桥暂停轮询，提示你重新授权。 |
-
-机器人消息和已删除消息会跳过。群和话题更新也会排除本人消息以及已进入点名提醒流程的消息。每批更新最多带 50 个编号，`count` 和首尾时间覆盖整个批次。成功送达一次点名后，话题会被跟踪 7 天，再次送达同一话题的点名会续期。默认最多跟踪 30 个话题，通过 `maxTrackedTopics` 调整。
-
-## Windows 登录自启
-
-配置好 webhook 后，在仓库根目录用当前用户的 PowerShell 执行。安装脚本注册 `LarkOrcaBridge` 计划任务并立即启动。之后每次登录 Windows 时无窗口启动，异常退出后最多重启三次。卸载脚本停止任务并移除注册。前台和后台共用本机状态，同一目录一次只运行一个轮询进程。
-
-```powershell
-# 安装并启动
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1
-
-# 停止并卸载
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
-```
-
-## 状态、限速与恢复
-
-- `.bridge/state.sqlite` 保存游标、跟踪话题、登录状态、消息投递记录和配额。`.bridge/runner.sqlite` 用来防止并发运行。`.bridge/bridge.log` 到约 1 MiB 时轮转，保留一份 `bridge.log.1`。Git 忽略整个 `.bridge/`。
-- 每轮查询窗口向前重叠 60 秒，按消息编号去重。搜索结果、各路由的投递记录和游标在同一次事务中落盘。每次发 webhook 前先记为「处理中」并计入该路由配额，HTTP 成功后标为「已送达」。重启时，遗留的「处理中」会标为「待确认」，可在对应 Bot 的自动化调用记录里核对。
-- 每轮最多发起 20 次飞书消息查询。每条路由在任意滚动一小时内最多发起 150 次 webhook 请求，含失败和重试。到达上限时，未尝试的消息保留在队列中。配额释放后，接收 `overflow` 的路由合并投递点名和私聊，其余路由按原类型逐条投递。
-- 点名、私聊和 `overflow` 遇到 HTTP 429、5xx 或明确未建立连接时，配额允许的情况下最多重试两次。一次请求结果未知时保留记录供核对。服务端报错后的重试可能重复唤醒 bot，提示词按消息编号去重。群和话题的更新每批只尝试一次。
-- `run` 检测到登录失效会暂停查询，在配额允许时向接收 `login_expired` 的每条路由尝试发送一次提醒。同一次失效跨进程重启也只对每条路由尝试一次。小桥每 10 分钟复查，用原 `lark-cli` 用户配置重新登录后会自动恢复轮询。
-
-## 已知限制与项目关系
-
-飞书搜索可能有约 1～2 分钟的索引延迟。索引延迟超过回看窗口时，提醒可能漏掉。暂不支持文档评论。
-
-小桥是社区工具。Orca 的官方功能进展见 `stablyai/orca` 仓库的 Issues。
+- 文档评论 @当前用户。先查同一个飞书应用在本机是否已有进程接收事件，集群模式只能一处接收。确认后再安排应用后台打开 `drive.notice.comment_add_v1`，通过用户身份长连接接收。
+- 开机自启和登录失效提醒。

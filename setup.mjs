@@ -38,7 +38,7 @@ export function systemClipboard(platform = process.platform, spawn = spawnSync) 
   }
 }
 
-export function setWebhook({ root, lockConfig, clipboard = systemClipboard(), route, types, chats, clearClipboard }) {
+export function setWebhook({ root, lockConfig, clipboard = systemClipboard(), route, types, chats, automationId, clearClipboard }) {
   const original = clipboard.read()
   const address = parseWebhook(original)
   if (!address) return { message: '剪贴板里不是 Orca webhook 地址', exitCode: 1 }
@@ -46,23 +46,32 @@ export function setWebhook({ root, lockConfig, clipboard = systemClipboard(), ro
   editConfig(root, lockConfig(), (config) => {
     const entries = config.routes ?? []
     if (!Array.isArray(entries)) throw new InputError('routes 必须是路由数组。')
-    if (route === undefined) {
+    if (route === undefined && automationId === undefined) {
       if (entries.some((entry) => entry?.name === 'default')) {
         throw new InputError('已有名为 default 的路由，请加 --route default 更新。')
       }
+      if (parseWebhook(config.webhookUrl)?.href !== webhookUrl) delete config.defaultAutomationId
       config.webhookUrl = webhookUrl
       return
     }
-    const index = entries.findIndex((entry) => entry?.name === route)
+    const name = route ?? 'default'
+    const index = entries.findIndex((entry) => entry?.name === name)
     const entry = {
-      ...entries[index], name: route, webhookUrl,
+      ...entries[index], name, webhookUrl, ...(automationId !== undefined && { automationId }),
       ...(types !== undefined && { types }), ...(chats !== undefined && { chats })
     }
+    delete entry.orcaBot
+    delete entry.orcaChat
+    delete entry.includeOwnWatchedMessages
+    if (automationId === undefined && parseWebhook(entries[index]?.webhookUrl)?.href !== webhookUrl) delete entry.automationId
     if (index < 0) entries.push(entry)
     else entries[index] = entry
     config.routes = entries
-    if (route === 'default') delete config.webhookUrl
-    const invalid = configureRoutes(config).find((item) => item.name === route && item.error)
+    if (name === 'default') {
+      delete config.webhookUrl
+      delete config.defaultAutomationId
+    }
+    const invalid = configureRoutes(config).find((item) => item.name === name && item.error)
     if (invalid) throw new InputError(invalid.error)
   })
   const cleared = !clearClipboard || clipboard.clear(original)
@@ -85,13 +94,26 @@ export function parseChat(input) {
 function routeEntry(config, route) {
   const entries = config.routes?.filter((entry) => entry?.name === route) ?? []
   if (route === 'default' && !entries.length && config.webhookUrl?.trim()) {
-    const entry = { name: route, webhookUrl: config.webhookUrl }
+    const entry = { name: route, webhookUrl: config.webhookUrl, automationId: config.defaultAutomationId }
     config.routes = [...(config.routes ?? []), entry]
     delete config.webhookUrl
+    delete config.defaultAutomationId
     return entry
   }
   if (entries.length !== 1) throw new InputError('请先配置目标路由，并确保路由名称唯一。')
   return entries[0]
+}
+
+export function setAutomation({ root, route, automationId, lockConfig }) {
+  editConfig(root, lockConfig(), (config) => {
+    if (route === 'default' && config.webhookUrl?.trim() && !config.routes?.some((entry) => entry?.name === route)) {
+      config.defaultAutomationId = automationId
+    } else {
+      routeEntry(config, route).automationId = automationId
+    }
+    const invalid = configureRoutes(config).find((entry) => entry.name === route && entry.error)
+    if (invalid) throw new InputError(invalid.error)
+  })
 }
 
 export async function addChat({ root, chatId, route, lark, lockConfig }) {

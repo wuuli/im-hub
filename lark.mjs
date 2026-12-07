@@ -43,11 +43,13 @@ export const REQUIRED_SCOPES = [
 export const isOpenId = (value) => typeof value === 'string' && /^ou_[a-zA-Z0-9]{1,96}$/.test(value)
 export const isChatId = (value) => typeof value === 'string' && /^oc_[a-zA-Z0-9]{1,96}$/.test(value)
 export const isMessageId = (value) => typeof value === 'string' && /^om_[a-zA-Z0-9]{1,96}$/.test(value)
+export const isThreadId = (value) => typeof value === 'string' && /^omt_[a-zA-Z0-9]{1,96}$/.test(value)
 
 export class LarkError extends Error {
-  constructor(message, kind = 'transient') {
+  constructor(message, kind = 'transient', outcome = kind) {
     super(message)
     this.kind = kind
+    this.outcome = outcome
   }
 }
 
@@ -83,9 +85,7 @@ function terminate(child) {
   if (!child.pid || child.exitCode !== null) return
   try {
     if (WINDOWS) {
-      const taskkill = process.env.SystemRoot
-        ? join(process.env.SystemRoot, 'System32', 'taskkill.exe')
-        : 'taskkill.exe'
+      const taskkill = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
       spawnSync(taskkill, ['/pid', String(child.pid), '/t', '/f'], {
         timeout: 5_000, stdio: 'ignore', windowsHide: true
       })
@@ -117,7 +117,7 @@ function execute(entry, args, signal) {
       terminate(child)
     }
     const onAbort = () => stop(signal.reason)
-    const timer = setTimeout(() => stop(new LarkError('lark-cli 查询超时。')), SEARCH_LIMITS.timeoutMs)
+    const timer = setTimeout(() => stop(new LarkError('lark-cli 查询超时。', 'transient', 'timeout')), SEARCH_LIMITS.timeoutMs)
     signal.addEventListener('abort', onAbort, { once: true })
 
     function capture(stream, limit) {
@@ -134,10 +134,13 @@ function execute(entry, args, signal) {
     const stdout = capture(child.stdout, SEARCH_LIMITS.stdoutBytes)
     const stderr = capture(child.stderr, SEARCH_LIMITS.stderrBytes)
     child.once('error', () => { failure ??= new LarkError('无法启动 lark-cli。', 'setup') })
-    child.once('close', (code) => {
+    child.once('close', (code, exitSignal) => {
       clearTimeout(timer)
       signal.removeEventListener('abort', onAbort)
-      if (failure) reject(failure)
+      if (failure) {
+        if (failure instanceof LarkError) Object.assign(failure, { exitCode: code, exitSignal })
+        reject(failure)
+      }
       else resolveResult({ code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) })
     })
   })
@@ -156,29 +159,33 @@ function parseReply({ code, stdout, stderr }) {
   if (code === 0 && reply && reply.ok !== false) return reply
   const problem = reply?.error ?? parseJson(stderr)?.error
   if (problem?.type === 'authentication' || problem?.subtype === 'user_unauthorized') {
-    throw new LarkError('飞书用户登录失效，请重新登录。', 'auth')
+    throw new LarkError('飞书用户登录失效，请由 当前用户重新登录。', 'auth')
   }
   if (SERVER_REFUSALS.has(problem?.subtype)) {
-    throw new LarkError('飞书用户授权缺少只读权限，请检查授权。', 'permissions')
+    throw new LarkError('飞书用户授权缺少只读权限，请由 当前用户检查。', 'permissions')
   }
-  throw new LarkError('lark-cli 查询失败或返回无法识别的结果。')
+  const kind = ['network', 'rate_limit', 'api', 'timeout'].includes(problem?.type) ? problem.type : 'invalid_reply'
+  const error = new LarkError('lark-cli 查询失败或返回无法识别的结果。', 'transient', kind)
+  if (Number.isSafeInteger(problem?.code)) error.upstreamCode = problem.code
+  throw error
 }
 
 export function interpretAuth(reply, now) {
   const user = reply.identities?.user
+  const canRefresh = user?.tokenStatus === 'needs_refresh'
   if (user?.status === 'missing' || user?.status === 'expired' || user?.tokenStatus === 'expired' ||
-      (user?.tokenStatus === 'needs_refresh' && Date.parse(user.refreshExpiresAt) <= now)) {
-    throw new LarkError('飞书用户登录失效，请重新登录。', 'auth')
+      (canRefresh && Date.parse(user.refreshExpiresAt) <= now)) {
+    throw new LarkError('飞书用户登录失效，请由 当前用户重新登录。', 'auth')
   }
-  if (user?.status !== 'ready' || !user.available || !isOpenId(user.openId) ||
-      !['valid', 'needs_refresh'].includes(user.tokenStatus)) {
+  const ready = user?.status === 'ready' || (user?.status === 'needs_refresh' && canRefresh)
+  if (!ready || !user.available || !isOpenId(user.openId) || !(user.tokenStatus === 'valid' || canRefresh)) {
     throw new LarkError('无法确认飞书用户登录状态。')
   }
   return {
     ownerId: user.openId,
     appId: typeof reply.appId === 'string' && /^cli_[a-zA-Z0-9]+$/.test(reply.appId) ? reply.appId : null,
     brand: reply.brand,
-    canRefresh: user.tokenStatus === 'needs_refresh',
+    canRefresh,
     scopes: typeof user.scope === 'string' ? user.scope.split(/[\s,]+/).filter(Boolean) : []
   }
 }
@@ -202,37 +209,84 @@ function readPage(reply, pageToken) {
   return { items, nextPage: hasMore ? nextPage : null }
 }
 
-export function createLark({ entry, profile, signal, invoke = execute, now = Date.now }) {
-  async function command(args) {
+export function createLark({ entry, profile, signal, invoke = execute, now = Date.now, log }) {
+  const failures = new Map()
+  async function command(operation, args, requestSignal = signal) {
     const globalArgs = profile ? ['--profile', profile] : []
-    return parseReply(await invoke(entry, [...globalArgs, ...args], signal))
+    const started = performance.now()
+    let result
+    let failure
+    try {
+      result = await invoke(entry, [...globalArgs, ...args], requestSignal)
+      return parseReply(result)
+    } catch (error) {
+      failure = error
+      throw error
+    } finally {
+      const streak = failure ? (failures.get(operation) ?? 0) + 1 : 0
+      failures.set(operation, streak)
+      const outcome = requestSignal.aborted ? 'aborted' : failure ? failure.outcome ?? 'error' : 'ok'
+      const code = result?.code ?? failure?.exitCode
+      const exitSignal = failure?.exitSignal
+      const upstream = failure?.upstreamCode
+      log?.(`lark-cli ${operation} elapsed_ms=${Math.round(performance.now() - started)}` +
+        ` exit_code=${code ?? '-'} signal=${exitSignal ?? '-'} outcome=${outcome} consecutive_failures=${streak}` +
+        (upstream === undefined ? '' : ` api_code=${upstream}`))
+    }
   }
 
   // The shortcuts fetch display names, attachments and replies before applying jq.
   // Use their read endpoints directly to fetch metadata with one request per call.
-  function api(method, path, { params, data, jq, onRequest }) {
+  function api(operation, method, path, { params, data, jq, onRequest }) {
     onRequest?.()
-    return command([
+    return command(operation, [
       'api', method, path, '--as', 'user', '--params', JSON.stringify(params),
       ...(data ? ['--data', JSON.stringify(data)] : []), '--jq', jq
     ])
   }
 
   return {
+    async readMessages(ids) {
+      const reply = await api('message.read', 'GET', `${MESSAGES_PATH}/mget`, {
+        params: { message_ids: ids }, jq: '{ok, identity, data: {items: .data.items}}'
+      })
+      return readItems(reply)
+    },
+    async readDeliveryMessages(ids, requestSignal) {
+      const reply = await command('message.delivery_read', [
+        'im', '+messages-mget', '--as', 'user', '--no-reactions', '--message-ids', ids.join(','),
+        '--jq', '{ok, identity, data: {items: [.data.messages[] | {message_id, msg_type, deleted, content, message_app_link, sender: (.sender | {id, name})}]}}'
+      ], requestSignal)
+      return readItems(reply)
+    },
+    async readContext(target) {
+      const reply = await api('message.context', 'GET', MESSAGES_PATH, {
+        params: { container_id_type: isThreadId(target) ? 'thread' : 'chat', container_id: target,
+          page_size: '10', sort_type: 'ByCreateTimeDesc' },
+        jq: '{ok, identity, data: {items: .data.items}}'
+      })
+      return readItems(reply)
+    },
     async auth() {
-      return interpretAuth(await command(['auth', 'status', '--json']), now())
+      return interpretAuth(await command('auth.status', ['auth', 'status', '--json']), now())
     },
     async checkChat(chatId) {
-      const reply = await api('GET', MESSAGES_PATH, {
+      const reply = await api('chat.check', 'GET', MESSAGES_PATH, {
         params: { container_id_type: 'chat', container_id: chatId, page_size: '1' },
         jq: CHAT_ACCESS_FIELDS
       })
       readItems(reply)
     },
+    async messageMetadata(messageId) {
+      const reply = await api('message.metadata', 'GET', `${MESSAGES_PATH}/mget`, {
+        params: { message_ids: [messageId] }, jq: LIST_FIELDS
+      })
+      return readItems(reply).find(({ message_id }) => message_id === messageId)
+    },
     async findChats(query) {
       let reply
       try {
-        reply = await command([
+        reply = await command('chat.search', [
           'im', '+chat-search', '--as', 'user', `--query=${query}`, '--disable-search-by-user',
           '--search-types', 'private,external,public_joined', '--page-size', '10', '--jq', CHAT_SEARCH_FIELDS
         ])
@@ -254,7 +308,7 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
         let members = count(chat.user_count) ?? count(chat.member_count)
         if (members === null) {
           try {
-            const detail = await api('GET', `${CHATS_PATH}/${chat.chat_id}`, {
+            const detail = await api('chat.detail', 'GET', `${CHATS_PATH}/${chat.chat_id}`, {
               params: {}, jq: '{ok, identity, data: (.data | {user_count})}'
             })
             if (detail.identity === 'user' && detail.ok === true) members = count(detail.data?.user_count)
@@ -276,14 +330,14 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       } }
       const messages = []
       for (let page = 0; page < pageLimit; page += 1) {
-        const reply = await api('POST', `${MESSAGES_PATH}/search`, {
+        const reply = await api(`search.${type}`, 'POST', `${MESSAGES_PATH}/search`, {
           params: { page_size: '30', ...(pageToken && { page_token: pageToken }) },
           data, jq: MATCH_FIELDS, onRequest
         })
         const { items: ids, nextPage } = readPage(reply, pageToken)
         if (!ids.every(isMessageId) || ids.length > 30) throw new LarkError('飞书搜索返回无效的消息编号。')
         if (ids.length) {
-          const details = await api('GET', `${MESSAGES_PATH}/mget`, {
+          const details = await api(`mget.${type}`, 'GET', `${MESSAGES_PATH}/mget`, {
             params: { message_ids: ids }, jq: LIST_FIELDS, onRequest
           })
           for (const message of readItems(details)) messages.push({ ...message, chat_type: chatType })
@@ -294,7 +348,7 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       return { messages, nextPage: pageToken }
     },
     async list({ chatId, threadId, start, end, pageToken, onRequest }) {
-      const reply = await api('GET', MESSAGES_PATH, {
+      const reply = await api(threadId ? 'list.thread' : 'list.chat', 'GET', MESSAGES_PATH, {
         params: {
           container_id_type: threadId ? 'thread' : 'chat', container_id: threadId ?? chatId,
           sort_type: threadId ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc', page_size: '50',

@@ -1,13 +1,27 @@
 import { configure, readLocalConfig } from './config.mjs'
 import { createLark, findLarkEntry, REQUIRED_SCOPES } from './lark.mjs'
+import { describeSubscription } from './subscription-cli.mjs'
+import { subscriptionProblem } from './subscription-orca.mjs'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { manifest, packageRoot, updateRecord, versionPattern } from './installation.mjs'
+import { resultSummary } from './updates.mjs'
+import { checkOrcaTarget } from './orca-delivery.mjs'
+import { findOrcaEntry } from './orca-history.mjs'
+
+export function verificationSummary({ pending = 0, held = 0, resent = 0, resentUnconfirmed = 0, resendFailed = 0 } = {}) {
+  return `待核实 ${pending} 条，保留为合并补投 ${held} 条，核实后已补投 ${resent} 条，` +
+    `补投后仍不明 ${resentUnconfirmed} 条，补投未送达 ${resendFailed} 条。`
+}
 
 export function supportedNode(version) {
   const match = /^v22\.(\d+)\.\d+$/.exec(version)
   return Boolean(match && Number(match[1]) >= 13)
 }
 
-export async function doctor({ root, signal, backgroundStatus, readLastRound, platform = process.platform,
-  version = process.version, now = Date.now, resolveEntry = findLarkEntry, makeLark = createLark }) {
+export async function doctor({ root, signal, backgroundStatus, readLastRound, readVerification, readSubscriptions, readUnexpectedErrors,
+  platform = process.platform, version = process.version, now = Date.now, resolveEntry = findLarkEntry, makeLark = createLark,
+  checkOrca = checkOrcaTarget }) {
   const checks = []
   function add(id, item, ok, next, details = {}) {
     checks.push({ id, item, ok, next, ...details })
@@ -59,7 +73,23 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, pl
     add('webhook', 'Webhook 路由', false, config ? '请配置至少一条路由。' : '请先修正本地 JSON 配置。')
   }
   for (const route of config?.routes ?? []) {
-    add('webhook', `Webhook 路由 ${route.name}`, !route.error, route.error ?? '地址格式有效。')
+    if (route.orca) {
+      const problem = route.error ?? await checkOrca(findOrcaEntry(config.orcaEntry), route.orca, signal)
+      add('orca_target', `Orca bot 路由 ${route.name}`, !problem, problem ??
+        (route.orca.chat ? '本机 Orca CLI 和指定会话可用。' : '本机 Orca CLI 可用，已解析当前 Home 会话。'))
+    } else add('webhook', `Webhook 路由 ${route.name}`, !route.error, route.error ?? '地址格式有效。')
+    try {
+      const recovery = await readVerification?.(route.name, now())
+      const stale = recovery?.stale ?? 0
+      const verification = route.orca ? '已启用收据核实。' :
+        route.automationId ? '已配置 Orca 自动化 ID。' : '未配置 Orca 自动化 ID，核实需人工处理。'
+      add('delivery_verification', `投递核实 ${route.name}`, stale === 0,
+        verification +
+        `${verificationSummary(recovery)}${stale ? `${stale} 条已超过 10 分钟，请检查运行记录。` : ''}`,
+        { severity: 'warning', recovery: recovery ?? null, automationConfigured: Boolean(route.automationId) })
+    } catch {
+      add('delivery_verification', `投递核实 ${route.name}`, false, '无法读取本地投递核实状态。')
+    }
   }
 
   if (!config?.watchChats.length) {
@@ -72,14 +102,31 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, pl
       try { await lark.checkChat(id); ok = true } catch { signal.throwIfAborted() }
     }
     const next = ok ? '用户身份可读。' : !auth ? '请先完成飞书用户登录。' : auth.canRefresh ?
-      '请等小桥轮询续期后复查。' : '请检查该群的成员身份、读取权限及网络，再复查。'
+      '请等 im-hub 轮询续期后复查。' : '请检查该群的成员身份、读取权限及网络，再复查。'
     add('watch_chat', `监听群 #${index + 1}`, ok, next)
   }
 
+  if (readSubscriptions && nodeOk) {
+    try {
+      const { subscriptions, problems } = await readSubscriptions(now())
+      add('subscriptions', 'bot 订阅', true, `${subscriptions.length} 条。`,
+        { count: subscriptions.length })
+      for (const row of subscriptions) add('subscription', '订阅明细', true, describeSubscription(row))
+      for (const { bot, problem } of problems) {
+        add('subscription_wake', `${bot} 订阅叫醒`, false, subscriptionProblem(problem), { severity: 'warning', problem })
+      }
+    } catch {
+      add('subscriptions', 'bot 订阅', false, '无法读取 im-hub 订阅状态。')
+    }
+  }
+
   if (platform === 'win32') {
-    const background = backgroundStatus()
+    const { state: background, watchdog } = backgroundStatus()
     add('background', 'Windows 后台任务', background === '运行中', background === '运行中' ? '正在运行。' :
       background === '未运行' ? '请运行 scripts/install-autostart.ps1。' : '请检查 Windows 任务计划程序。')
+    add('watchdog', 'Windows 看门狗', watchdog === true, watchdog ? '每 5 分钟触发。' :
+      watchdog === null ? '无法读取触发器，请检查 Windows 任务计划程序。' :
+        '缺少每 5 分钟触发器，请运行 scripts/install-autostart.ps1。', { configured: watchdog })
   } else {
     add('background', '后台任务', true, '此平台使用 node cli.mjs run 前台轮询。')
   }
@@ -96,12 +143,32 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, pl
         lastRoundAt = time
         const age = now() - Date.parse(time)
         recent = age >= 0 && age <= (config?.intervalSeconds ?? 60) * 3000
-        roundNext = recent ? `${time}。` : `${time}。请检查小桥是否仍在轮询。`
+        roundNext = recent ? `${time}。` : `${time}。请检查 im-hub 是否仍在轮询。`
       }
     } catch {
       roundNext = '无法读取轮询记录，请检查本地状态。'
     }
   }
   add('last_round', '最近一轮', recent, roundNext, { lastRoundAt })
+  try {
+    const count = await readUnexpectedErrors(now())
+    add('unexpected_errors', '最近 24 小时意外错误', count === 0,
+      `${count} 次。${count ? '详情见 .bridge/bridge.log 或轮转日志。' : ''}`, { severity: 'warning', count })
+  } catch {
+    add('unexpected_errors', '最近 24 小时意外错误', false, '无法读取本地日志。', { count: null })
+  }
+  const present = (entry) => typeof entry === 'string' && existsSync(join(packageRoot, entry))
+  add('package', 'im-hub 安装入口', present(manifest.bin?.['im-hub']) && present(manifest.bin?.['im-hub-daemon']),
+    '检查 CLI 和常驻进程入口。')
+  const versionOk = versionPattern.test(manifest.version)
+  add('version', '运行版本', versionOk, versionOk ? manifest.version : '版本无效。')
+  add('channel', '更新通道', Boolean(config), config ? `${config.update.channel}，自动更新${config.update.enabled ? '开启' : '关闭'}。` : '请检查更新配置。')
+  try {
+    const record = updateRecord(root)
+    add('update_result', '上次更新', !record.alarm && record.last?.result !== 'failed', resultSummary(record), { severity: 'warning' })
+  } catch {
+    add('update_result', '上次更新', false, '无法读取更新记录。', { severity: 'warning' })
+  }
+  add('mcp', 'MCP stdio 入口', present(manifest.bin?.['im-hub-mcp']) && existsSync(join(packageRoot, 'server.mjs')), 'im-hub-mcp')
   return { ok: checks.every((check) => check.ok), checks }
 }

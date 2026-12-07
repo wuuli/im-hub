@@ -4,8 +4,11 @@ import { join } from 'node:path'
 import { isChatId } from './lark.mjs'
 import { configureRoutes } from './routes.mjs'
 import { DEFAULT_TOPIC_LIMIT } from './watch.mjs'
+import { isAbsolute } from 'node:path'
 
 export class InputError extends Error {}
+export const DEFAULT_BATCH = { quietMs: 75_000, maxWaitMs: 90_000, maxMessages: 10 }
+export const DEFAULT_POST_TIMEOUT_MS = 20_000
 
 export function readLocalConfig(root) {
   return readConfigFile(join(root, 'config.local.json'), 'config.local.json', true)
@@ -30,7 +33,7 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   if (!Number.isInteger(intervalSeconds) || intervalSeconds < 5 || intervalSeconds > 3600) {
     throw new InputError('intervalSeconds 必须是 5 至 3600 之间的整数。')
   }
-  for (const key of ['webhookUrl', 'larkCliEntry', 'larkProfile']) {
+  for (const key of ['webhookUrl', 'larkCliEntry', 'larkProfile', 'orcaCliEntry']) {
     if (config[key] != null && typeof config[key] !== 'string') {
       throw new InputError(`config.local.json 的 ${key} 必须是字符串。`)
     }
@@ -46,10 +49,41 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   if (config.routes !== undefined && !Array.isArray(config.routes)) {
     throw new InputError('routes 必须是路由数组。')
   }
+  const quiet = config.batchQuietSeconds ?? DEFAULT_BATCH.quietMs / 1000
+  const maxWait = config.batchMaxWaitSeconds ?? DEFAULT_BATCH.maxWaitMs / 1000
+  const maxMessages = config.batchMaxMessages ?? DEFAULT_BATCH.maxMessages
+  if (!Number.isInteger(quiet) || quiet < 0 || quiet > 3600) {
+    throw new InputError('batchQuietSeconds 必须是 0 至 3600 之间的整数。')
+  }
+  if (!Number.isInteger(maxWait) || maxWait < quiet || maxWait > 3600) {
+    throw new InputError('batchMaxWaitSeconds 必须是静默秒数至 3600 之间的整数。')
+  }
+  if (!Number.isInteger(maxMessages) || maxMessages < 1 || maxMessages > 50) {
+    throw new InputError('batchMaxMessages 必须是 1 至 50 之间的整数。')
+  }
+  const postTimeout = config.postTimeoutSeconds ?? DEFAULT_POST_TIMEOUT_MS / 1000
+  if (!Number.isInteger(postTimeout) || postTimeout < 1 || postTimeout > 45) {
+    throw new InputError('postTimeoutSeconds 必须是 1 至 45 之间的整数。')
+  }
+  const update = config.update ?? {}
+  const channel = update.channel ?? 'latest'
+  const registry = update.registry
+  if (typeof update !== 'object' || Array.isArray(update) ||
+      (update.enabled !== undefined && typeof update.enabled !== 'boolean') || !['latest', 'beta'].includes(channel)) {
+    throw new InputError('update 需要有效的 enabled 和 latest / beta 通道。')
+  }
+  if (registry !== undefined && !(typeof registry === 'string' && isAbsolute(registry))) {
+    const url = typeof registry === 'string' && URL.parse(registry)
+    if (!url || !(url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')) ||
+        url.username || url.password || url.search || url.hash) throw new InputError('更新源需要 HTTPS 地址或本地绝对目录。')
+  }
   return {
+    update: { enabled: update.enabled ?? false, channel, registry },
     routes: configureRoutes(config, override),
     intervalSeconds, watchChats: [...new Set(watchChats)], topicLimit,
-    entry: config.larkCliEntry, profile: config.larkProfile
+    batch: { quietMs: quiet * 1000, maxWaitMs: maxWait * 1000, maxMessages },
+    entry: config.larkCliEntry, profile: config.larkProfile, orcaEntry: config.orcaCliEntry || undefined,
+    postTimeoutMs: postTimeout * 1000
   }
 }
 
@@ -57,7 +91,8 @@ export function editConfig(root, lock, edit, { create = true } = {}) {
   try {
     const current = readLocalConfig(root)
     if (!current && !create) return
-    const config = current ?? readConfigFile(join(root, 'config.example.json'), 'config.example.json')
+    const config = current ?? readConfigFile(join(root, 'config.example.json'), 'config.example.json', true) ??
+      readConfigFile(new URL('./config.example.json', import.meta.url), 'config.example.json')
     // Keep the raw keys, including fields that this version does not interpret.
     edit(config)
     configure(config)
