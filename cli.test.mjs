@@ -31,12 +31,15 @@ export const findLarkEntry = () => undefined
 export const createLark = () => ${larkBody}
 globalThis.fetch = () => { throw new Error('Fixture forbids network requests') }
 `)
-  function run(config, override, command = ['status'], timeout = 10_000) {
+  // Allow the CLI to finish after its Windows task query reaches its own 10-second timeout.
+  function run(config, override, command = ['status'], timeout = 25_000) {
     writeFileSync(join(directory, 'config.local.json'), JSON.stringify(config))
     const env = { ...process.env, IM_HUB_HOME: directory, FEISHU_BRIDGE_TASK: 'FixtureMissingTask' }
     delete env.ORCA_WEBHOOK_URL
     if (override !== undefined) env.ORCA_WEBHOOK_URL = override
-    return spawnSync(process.execPath, ['cli.mjs', ...command], { cwd: directory, encoding: 'utf8', env, timeout })
+    const result = spawnSync(process.execPath, ['cli.mjs', ...command], { cwd: directory, encoding: 'utf8', env, timeout })
+    assert.ifError(result.error)
+    return result
   }
   return { directory, run }
 }
