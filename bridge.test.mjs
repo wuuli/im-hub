@@ -1235,3 +1235,57 @@ test('permits a read-only status reader while excluding a second live writer', (
     reader.close()
   }
 })
+
+test('delivery snapshot across subscriptions, searches, watched chats and followed threads', async (t) => {
+  const fake = harness(t)
+  const all = captureRoute('all')
+  const direct = captureRoute('direct', { types: ['direct_message'] })
+  const checker = fake.makeChecker({ routes: [all, direct], watchChats: ['oc_fakeGroup'],
+    batch: { quietMs: 0, maxWaitMs: 0, maxMessages: 10 } })
+  await checker.poll()
+  const sub = 'oc_fakeSubscription'
+  fake.state.subscriptions.register('fake-bot', 'fake', 'fake-automation', 'fake-session', initial)
+  fake.state.subscriptions.add('fake-bot', { kind: 'chat', target: sub, chatId: sub,
+    types: ['chat_update'], expiresAt: initial + HOUR_MS, note: '' }, initial)
+  fake.input.mentioned = ['fakeFirst', 'fakeSecond'].map((id, i) => message(id, initial + 1 + i,
+    { thread_id: 'omt_fakeTopic', chat_id: 'oc_fakeMentions' }))
+  fake.input.direct_message = [message('fakeDirect', initial + 3, { chat_type: 'p2p' })]
+  fake.lists.set('oc_fakeGroup', [message('fakeWatched', initial + 4, { mentions: [], chat_id: 'oc_fakeGroup' })])
+  fake.lists.set(sub, [message('fakeInbox', initial + 5, { mentions: [], chat_id: sub })])
+  fake.advance()
+  await checker.poll()
+  fake.lists.set('omt_fakeTopic', [message('fakeReply', initial + 60_001,
+    { mentions: [], chat_id: 'oc_fakeMentions', thread_id: 'omt_fakeTopic' })])
+  fake.advance()
+  await checker.poll()
+  const batches = (route) => route.posts.map((p) => [p.type, p.message_ids ?? [p.message_id]])
+  assert.deepEqual(batches(all), [ ['overflow', ['om_fakeFirst', 'om_fakeSecond']],
+    ['direct_message', ['om_fakeDirect']], ['chat_update', ['om_fakeWatched']], ['thread_update', ['om_fakeReply']] ])
+  assert.deepEqual(batches(direct), [['direct_message', ['om_fakeDirect']]])
+  assert.deepEqual(fake.state.subscriptions.take('fake-bot', initial + 120_000).map((p) => p.message_id), ['om_fakeInbox'])
+})
+
+test('delivery snapshot for retry, receipt verification and independent hourly quota', async (t) => {
+  const fake = harness(t)
+  const uncertain = captureRoute('uncertain', { automationId: 'fake-automation', async post(p) {
+    this.posts.push(p.message_id)
+    return this.posts.length < 3 ? { ok: false, retry: true } : { ok: false, ambiguous: true }
+  } })
+  const full = captureRoute('full')
+  const checker = fake.makeChecker({ routes: [uncertain, full], readHistory: async () => ({
+    received: new Set(['om_fakeRetry']), oldestAt: initial }) })
+  await checker.poll()
+  for (let i = 0; i < 150; i++) fake.state.beginAttempt(initial, [], 150, false, 'full')
+  fake.input.mentioned = [message('fakeRetry', initial + 1)]
+  fake.advance()
+  await checker.poll()
+  assert.deepEqual(uncertain.posts, Array(3).fill('om_fakeRetry'))
+  assert.deepEqual(fake.delays, [500, 1000])
+  assert.deepEqual(full.posts, [])
+  assert.equal(fake.state.counts('full').deferred, 1)
+  assert.equal(fake.state.verificationCounts('uncertain', initial + 60_000).pending, 1)
+  fake.advance()
+  await checker.verify(uncertain)
+  assert.equal(fake.state.counts('uncertain').delivered, 1)
+  assert.equal(fake.state.attempts(initial + 120_000, 'uncertain'), 3)
+})
