@@ -69,10 +69,14 @@ function validVersion(version) {
   return typeof version === 'string' && version.length <= 128 && versionPattern.test(version)
 }
 
-function betaTarget({ beta, latest }) {
-  if (!validVersion(beta)) return latest
-  if (!validVersion(latest)) return beta
-  return newer(latest, beta) ? latest : beta
+export function channelTarget(tags, channel) {
+  const channels = channel === 'next' ? ['next', 'beta', 'latest'] : channel === 'beta' ? ['beta', 'latest'] : ['latest']
+  let target
+  for (const tag of channels) {
+    const version = tags[tag]
+    if (validVersion(version) && (!target || newer(version, target))) target = version
+  }
+  return target
 }
 
 function npmEntry() {
@@ -106,11 +110,11 @@ export async function checkForUpdate({ root, settings, gate, signal, now = Date.
       mkdirSync(prefix, { recursive: true, mode: 0o700 })
       if (local) {
         const tags = JSON.parse(readFileSync(join(registry, 'dist-tags.json'), 'utf8'))
-        target = channel === 'beta' ? betaTarget(tags) : tags[channel]
-      } else if (channel === 'beta') {
+        target = channelTarget(tags, channel)
+      } else if (channel !== 'latest') {
         const { stdout } = await npm(['dist-tag', 'ls', manifest.name])
-        const tags = Object.fromEntries(Array.from(stdout.matchAll(/^(beta|latest): (\S+)$/gm), ([, tag, version]) => [tag, version]))
-        target = betaTarget(tags)
+        const tags = Object.fromEntries(Array.from(stdout.matchAll(/^(next|beta|latest): (\S+)$/gm), ([, tag, version]) => [tag, version]))
+        target = channelTarget(tags, channel)
       } else {
         target = JSON.parse((await npm(['view', `${manifest.name}@${channel}`, 'version', '--json'])).stdout)
       }

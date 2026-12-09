@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { createChecker } from './bridge.mjs'
-import { checkOrcaTarget, createOrcaDelivery } from './orca-delivery.mjs'
+import { checkOrcaTarget, createOrcaDelivery, orcaSendWaker } from './orca-delivery.mjs'
 import { configureRoutes } from './routes.mjs'
 import { openState } from './state.mjs'
 
@@ -133,11 +133,11 @@ test('an Orca timeout preserves the exact batch for replay across restart and re
       message_id: id, create_time: started + index - 1
     }))
     const readMessages = async (ids) => ids.map((id) => ({ message_id: id, content: 'Fixture' }))
-    const { post, replay } = createOrcaDelivery({
+    const waker = orcaSendWaker({
       entry: fake.entry, target, readMessages, signal, timeout: 4000, invoke: fake.invoke('timeout')
     })
     const [config] = configureRoutes({ routes: [{ name: 'default', orcaBot: target.bot, includeOwnWatchedMessages: true }] })
-    const route = { ...config, post, replayOrca: replay }
+    const route = { ...config, waker }
     const checkerFor = (store) => createChecker({
       state: store, signal, now: () => time, log() {}, watchChats: [chat], routes: [route],
       postTimeoutMs: 4000, batch: { quietMs: 0, maxWaitMs: 0, maxMessages: 10 },

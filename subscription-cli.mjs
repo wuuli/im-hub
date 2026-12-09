@@ -1,7 +1,6 @@
 import { InputError } from './config.mjs'
-import { isChatId, isMessageId, isThreadId } from './lark.mjs'
+export { resolveSubscription } from './sources/lark-cli/targets.mjs'
 import { isAutomationId } from './routes.mjs'
-import { parseChat } from './setup.mjs'
 
 const types = ['mentioned', 'chat_update', 'thread_update']
 const isTime = (value) => /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:\d\d)$/.test(value)
@@ -37,32 +36,6 @@ export function parseSubscriptionArgs(args) {
   const note = redactNote(flags.get('--note') ?? '')
   if (note.length > 300) throw new InputError('备注最多 300 字。')
   return { command, target, bot: flags.get('--bot'), expiresAt, types: selection, note }
-}
-
-export async function resolveSubscription(input, lark, now) {
-  const target = input.trim()
-  if (isThreadId(target)) {
-    // Topic history is read without start/end filters. Probe once to check visibility.
-    await lark.list({ threadId: target, start: now, end: now })
-    return { kind: 'thread', target, threadId: target }
-  }
-  if (isMessageId(target)) {
-    const root = await lark.messageMetadata(target)
-    if (!root || !isChatId(root.chat_id) || root.deleted) throw new InputError('该话题消息无法读取。')
-    const rootId = [root.root_id, root.parent_id, target].find(isMessageId)
-    const threadId = isThreadId(root.thread_id) ? root.thread_id : undefined
-    return { kind: 'thread', target: threadId ?? rootId, chatId: root.chat_id, threadId, rootId }
-  }
-  const link = URL.parse(target)
-  if (link?.protocol === 'https:' && /^(?:[a-z0-9-]+\.)*(?:feishu\.cn|larksuite\.com)$/i.test(link.hostname) &&
-    link.pathname === '/client/thread/open') {
-    const threadId = ['openthreadid', 'open_thread_id', 'openThreadId'].map((key) => link.searchParams.get(key)).find(isThreadId)
-    if (!threadId) throw new InputError('话题链接需包含有效的 thread_id。')
-    return resolveSubscription(threadId, lark, now)
-  }
-  const chatId = parseChat(target)
-  await lark.checkChat(chatId)
-  return { kind: 'chat', target: chatId, chatId }
 }
 
 export function describeSubscription({ id, bot, kind, target, types, expires_at: expiresAt, note }) {

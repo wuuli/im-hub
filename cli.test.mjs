@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -15,11 +15,12 @@ function cliFixture(context, larkBody = '({ auth: async () => ({ canRefresh: fal
   context.after(() => rmSync(directory, { recursive: true, force: true }))
   for (const file of ['cli.mjs', 'bridge.mjs', 'config.mjs', 'doctor.mjs', 'log.mjs', 'orca-history.mjs', 'orca-delivery.mjs',
     'routes.mjs', 'setup.mjs', 'state.mjs', 'watch.mjs', 'subscriptions.mjs', 'subscription-orca.mjs', 'subscription-cli.mjs',
-    'package.json', 'launcher.mjs', 'runtime.mjs', 'installation.mjs', 'updates.mjs', 'operations.mjs',
+    'message.mjs', 'lark.mjs', 'package.json', 'launcher.mjs', 'runtime.mjs', 'installation.mjs', 'updates.mjs', 'operations.mjs',
     'daemon.mjs', 'mcp.mjs', 'server.mjs']) {
     copyFileSync(new URL(file, import.meta.url), join(directory, file))
   }
-  writeFileSync(join(directory, 'lark.mjs'), `
+  for (const folder of ['sources', 'wakers']) cpSync(new URL(folder, import.meta.url), join(directory, folder), { recursive: true })
+  writeFileSync(join(directory, 'sources/lark-cli/lark.mjs'), `
 export class LarkError extends Error {}
 export const isOpenId = () => false
 export const isChatId = (id) => /^oc_[a-z]+$/.test(id)
@@ -165,7 +166,7 @@ test('run recovers a polling round and exits only after five consecutive unexpec
     message: 'poll fixture at [已隐藏] [已隐藏] token=[已隐藏] [已隐藏]',
     code: 'E_FIXTURE', errcode: 42, stack: entries[0].stack, consecutive: 1
   })
-  assert.match(entries[0].stack, /TypeError: poll fixture.*\n\s+at Object.auth \(\.\/lark\.mjs:\d+:\d+\)/)
+  assert.match(entries[0].stack, /TypeError: poll fixture.*\n\s+at Object.auth \(\.\/sources\/lark-cli\/lark\.mjs:\d+:\d+\)/)
   assert.doesNotMatch(log + result.stdout + result.stderr, /https?:|wh_fixture|fixture_key|extra_fixture/)
   assert.doesNotMatch(result.stdout + result.stderr, /E_FIXTURE|unexpected_error/)
   assert.equal(recentUnexpectedErrors(logFile, Date.now()), 6)

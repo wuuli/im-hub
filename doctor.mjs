@@ -1,3 +1,5 @@
+import { checkWebhookTarget } from './wakers/webhook/index.mjs'
+import { createLarkSource } from './sources/lark-cli/index.mjs'
 import { configure, readLocalConfig } from './config.mjs'
 import { createLark, findLarkEntry, REQUIRED_SCOPES } from './lark.mjs'
 import { describeSubscription } from './subscription-cli.mjs'
@@ -51,7 +53,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
   let auth
   let authProblem
   if (lark && config) {
-    try { auth = await lark.auth() } catch (error) { authProblem = error.kind }
+    try { auth = await createLarkSource({ lark }).health() } catch (error) { authProblem = error.kind }
     signal.throwIfAborted()
   }
   const authNext = auth ? (auth.canRefresh ? '本地登录可续期。' : '本地登录有效。') :
@@ -77,7 +79,10 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
       const problem = route.error ?? await checkOrca(findOrcaEntry(config.orcaEntry), route.orca, signal)
       add('orca_target', `Orca bot 路由 ${route.name}`, !problem, problem ??
         (route.orca.chat ? '本机 Orca CLI 和指定会话可用。' : '本机 Orca CLI 可用，已解析当前 Home 会话。'))
-    } else add('webhook', `Webhook 路由 ${route.name}`, !route.error, route.error ?? '地址格式有效。')
+    } else {
+      const problem = checkWebhookTarget(route)
+      add('webhook', `Webhook 路由 ${route.name}`, !problem, problem ?? '地址格式有效。')
+    }
     try {
       const recovery = await readVerification?.(route.name, now())
       const stale = recovery?.stale ?? 0

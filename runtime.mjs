@@ -7,7 +7,8 @@ import { configure, InputError, readLocalConfig } from './config.mjs'
 import { createLark, findLarkEntry, isChatId, isMessageId, isThreadId, LarkError } from './lark.mjs'
 import { appendLog, appendUnexpectedError, logLine } from './log.mjs'
 import { createOrcaHistory, deliveryEvidence, findOrcaEntry } from './orca-history.mjs'
-import { createOrcaDelivery } from './orca-delivery.mjs'
+import { orcaSendWaker } from './wakers/orca-send/index.mjs'
+import { webhookWaker } from './wakers/webhook/index.mjs'
 import { EVENT_TYPES, isAutomationId, isRouteName } from './routes.mjs'
 import { addChat, parseChat, removeChat, setAutomation, setWebhook } from './setup.mjs'
 import { parseSubscriptionArgs, subscriptionUsage } from './subscription-cli.mjs'
@@ -246,6 +247,7 @@ async function main(argv, signal) {
   }
   const runnerLock = command === 'run' ? lockRunner(stateDirectory) : null
   let state
+  let checker
   let writable
   try {
     const config = configure(readLocalConfig(root) ?? {})
@@ -263,19 +265,20 @@ async function main(argv, signal) {
     const runSignal = AbortSignal.any([signal, runtime.signal])
     const lark = createLark({ entry: findLarkEntry(config.entry), profile: config.profile, signal: runSignal, log })
     const { createChecker, createWebhook } = await import('./bridge.mjs')
+    const readHistory = createOrcaHistory({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal, log })
     const routes = writable ? config.routes.map(({ webhookUrl, ...route }) => {
-      if (!route.orca) return { ...route, post: createWebhook(webhookUrl, runSignal, fetch, Date.now, config.postTimeoutMs) }
-      const delivery = createOrcaDelivery({
+      if (!route.orca) return { ...route, waker: webhookWaker(createWebhook(webhookUrl, runSignal, fetch, Date.now, config.postTimeoutMs), readHistory) }
+      const waker = orcaSendWaker({
         entry: findOrcaEntry(config.orcaEntry), target: route.orca, readMessages: lark.readDeliveryMessages,
         signal: runSignal, timeout: config.postTimeoutMs
       })
-      return { ...route, post: delivery.post, replayOrca: delivery.replay }
+      return { ...route, waker }
     }) : []
-    const checker = createChecker({
+    checker = createChecker({
       lark, state, routes, signal: runSignal, log, since, pageLimit: command === '--once' ? 3 : 1,
       watchLogin: command === 'run', watchChats: config.watchChats, topicLimit: config.topicLimit,
       batch: config.batch, backgroundDelivery: command === 'run', postTimeoutMs: config.postTimeoutMs,
-      readHistory: createOrcaHistory({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal, log })
+      readHistory
     })
     const subscriptionOrca = writable && createSubscriptionOrca({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal })
     checker.start()
@@ -310,7 +313,7 @@ async function main(argv, signal) {
           consecutive = 0
         } catch (error) {
           runSignal.throwIfAborted()
-          if (error instanceof LarkError && error.kind === 'transient') {
+          if (error instanceof LarkError && (error.kind === 'transient' || (error.kind === 'invalid' && error.outcome !== 'identity' && error.outcome !== 'setup'))) {
             log(error.message)
             consecutive = 0
           } else {
@@ -351,7 +354,7 @@ async function main(argv, signal) {
         await sleep(1000, undefined, { signal: runSignal })
       }
     }
-    const loops = [poll(), ...routes.map(deliver), ...routes.filter(({ automationId, replayOrca }) => automationId || replayOrca).map(verify),
+    const loops = [poll(), ...routes.map(deliver), ...routes.filter(({ automationId, orca }) => automationId || orca).map(verify),
       ...(writable ? [wake()] : [])]
     try {
       await Promise.all(loops)
@@ -368,6 +371,7 @@ async function main(argv, signal) {
     else throw error
   } finally {
     try {
+      checker?.close()
       state?.close()
     } finally {
       runnerLock?.close()

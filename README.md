@@ -52,7 +52,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'scripts
 
 ### 自动更新
 
-`config.local.json` 可增加 `"update": {"enabled": true, "channel": "beta"}`。默认关闭，通道默认 `latest`。`latest` 通道查询正式版标签。`beta` 通道在 `beta` 和 `latest` 标签中选版本号较高的一个，只有一个标签时使用该标签。`registry` 省略时由本机 npm 配置解析。也可设置为受信任的 HTTPS registry，或离线 tarball 目录绝对路径。离线目录按 `<版本>.tgz` 命名包，用 `dist-tags.json` 将 `latest`、`beta` 映射为版本。凭据通过本机 npm 配置管理。
+`config.local.json` 可增加 `"update": {"enabled": true, "channel": "beta"}`。默认关闭，通道默认 `latest`。`latest` 通道查询正式版标签。`beta` 通道在 `beta` 和 `latest` 标签中选版本号较高的一个，只有一个标签时使用该标签。`next` 通道从 `next`、`beta`、`latest` 三个标签中选择最高版本。`registry` 省略时由本机 npm 配置解析。也可设置为受信任的 HTTPS registry，或离线 tarball 目录绝对路径。离线目录按 `<版本>.tgz` 命名包，用 `dist-tags.json` 将 `latest`、`beta`、`next` 映射为版本。凭据通过本机 npm 配置管理。
 
 服务在轮询结束时检查更新，每个通道完成一次查询后等待 24 小时。如果 Webhook 常规投递、核实补投或 Orca 叫醒在途，则推迟到下一轮。更新期间暂停新的投递，使用 npm 禁用安装脚本，在独立目录安装更高的版本。候选进程离线检查 Node、包名及版本、三个入口、核心模块、CLI 解析、MCP 握手和工具表、配置路由、SQLite 游标及订阅。通过后原子切换安装记录，守护进程释放锁后加载新版。新开的 CLI 和 MCP 会话使用同一版本；已有 MCP 会话重连后加载新版。
 

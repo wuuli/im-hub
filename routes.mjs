@@ -67,7 +67,10 @@ export function configureRoutes(config, override) {
   }).filter((route) => route.webhookUrl || route.orca || route.error)
 }
 
-export function matchesRoute(route, { type, chat_id: chatId, ownWatched }) {
+export function matchesRoute(route, event) {
+  const type = event.kind === 'direct' ? 'direct_message' : event.kind === 'watched' ? 'chat_update' : event.kind ?? event.type
+  const chatId = event.conversation?.parent ?? event.conversation?.id ?? event.chat_id
+  const { ownWatched } = event
   return (!route.types || route.types.includes(type)) &&
     (chatId === undefined || !route.chats || route.chats.includes(chatId)) &&
     (!ownWatched || route.includeOwnWatchedMessages)

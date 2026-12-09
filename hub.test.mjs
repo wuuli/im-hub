@@ -209,7 +209,7 @@ test('beta updates from a stale prerelease tag to the stable release', async (t)
   const root = temp(t)
   const version = '0.2.0'
   candidate(root, version)
-  writeFileSync(join(root, 'dist-tags.json'), JSON.stringify({ beta: '0.2.0-beta.9', latest: version }))
+  writeFileSync(join(root, 'dist-tags.json'), JSON.stringify({ next: '99.0.0-alpha.1', beta: '0.2.0-beta.9', latest: version }))
   const settings = { enabled: true, channel: 'beta', registry: root }
   assert.equal(await checkForUpdate({ root, settings, gate: deliveryGate(), signal }), true)
   assert.equal(updateRecord(root).last.to, version)
@@ -221,7 +221,7 @@ test('beta accepts a registry with only the latest tag', async (t) => {
   const server = createServer((request, response) => {
     if (request.url === '/-/package/@wuuli%2fim-hub/dist-tags') {
       response.setHeader('Content-Type', 'application/json')
-      response.end(JSON.stringify({ latest: version }))
+      response.end(JSON.stringify({ next: '99.0.0-alpha.1', latest: version }))
     } else {
       response.writeHead(404).end()
     }
