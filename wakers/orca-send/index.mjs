@@ -1,3 +1,4 @@
+import { readOrca, OrcaReadError } from '../orca-read.mjs'
 import { deliveryResult, notificationEvent } from '../../message.mjs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -25,10 +26,9 @@ function localOptions(signal, timeout) {
 }
 
 async function resolveSession(entry, { bot, chat }, options, invoke) {
-  const { stdout } = await invoke(entry, ['bot', 'chats', '--bot', bot.slice(4), ...localJson], options)
-  const reply = parseReply(stdout)
-  const matches = reply?.ok === true && Array.isArray(reply.result?.chats) ?
-    reply.result.chats.filter((row) => !row.closed && (chat ? row.id === chat : row.home === true)) : []
+  const result = await readOrca(entry, ['bot', 'chats', '--bot', bot.slice(4), ...localJson], options, invoke)
+  if (!Array.isArray(result.chats)) throw new OrcaReadError('响应缺少会话列表')
+  const matches = result.chats.filter((row) => row && !row.closed && (chat ? row.id === chat : row.home === true))
   return matches.length === 1 && isAutomationId(matches[0].id) ? matches[0].id : undefined
 }
 
@@ -37,9 +37,10 @@ export async function checkOrcaTarget(entry, target, signal, invoke = execute) {
     if (!await resolveSession(entry, target, localOptions(signal, 10_000), invoke)) {
       return target.chat ? '目标 Orca 会话不可用。' : '无法确定目标 Orca bot 当前唯一的 Home 会话。'
     }
-  } catch {
+  } catch (error) {
     signal.throwIfAborted()
-    return '无法查询目标 Orca 会话，请检查 orcaCliEntry 和 Orca 运行状态。'
+    if (!(error instanceof OrcaReadError)) throw error
+    return `查询目标 Orca 会话失败（${error.message}）。`
   }
 }
 

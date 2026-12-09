@@ -176,3 +176,26 @@ test('an Orca timeout preserves the exact batch for replay across restart and re
     }
   } finally { state.close() }
 })
+
+test('a complete read-only Home reply survives a slow Orca process exit', async () => {
+  const reply = JSON.stringify({ ok: true, result: { chats: [{ id: chatId, home: true }] } })
+  const delayed = async () => { throw Object.assign(new Error('private arguments'), {
+    killed: true, signal: 'SIGTERM', code: null, stdout: reply }) }
+  assert.equal(await checkOrcaTarget('fixture', target, signal, delayed), undefined)
+  const partial = async () => { throw Object.assign(new Error('private arguments'), {
+    killed: true, signal: 'SIGTERM', code: null, stdout: reply.slice(0, -1) }) }
+  const diagnostic = await checkOrcaTarget('fixture', target, signal, partial)
+  assert.match(diagnostic, /10000.*超时|超时.*10000/)
+  assert.doesNotMatch(diagnostic, /private arguments/)
+})
+
+test('Orca lookup diagnostics distinguish executable and runtime errors without echoing command data', async () => {
+  const refused = async () => { throw Object.assign(new Error('private command'), {
+    code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'runtime_unavailable', message: 'private detail' } }) }) }
+  const missing = async () => { throw Object.assign(new Error('private path'), { code: 'ENOENT' }) }
+  for (const [invoke, reason] of [[refused, /runtime_unavailable/], [missing, /ENOENT/]]) {
+    const diagnostic = await checkOrcaTarget('fixture', target, signal, invoke)
+    assert.match(diagnostic, reason)
+    assert.doesNotMatch(diagnostic, /private/)
+  }
+})

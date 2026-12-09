@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { manifest, packageRoot, updateRecord, versionPattern } from './installation.mjs'
 import { resultSummary } from './updates.mjs'
-import { checkOrcaTarget } from './orca-delivery.mjs'
+import { orcaSendWaker } from './wakers/orca-send/index.mjs'
 import { findOrcaEntry } from './orca-history.mjs'
 
 export function verificationSummary({ pending = 0, held = 0, resent = 0, resentUnconfirmed = 0, resendFailed = 0 } = {}) {
@@ -23,7 +23,7 @@ export function supportedNode(version) {
 
 export async function doctor({ root, signal, backgroundStatus, readLastRound, readVerification, readSubscriptions, readUnexpectedErrors,
   platform = process.platform, version = process.version, now = Date.now, resolveEntry = findLarkEntry, makeLark = createLark,
-  checkOrca = checkOrcaTarget }) {
+  makeOrcaWaker = orcaSendWaker }) {
   const checks = []
   function add(id, item, ok, next, details = {}) {
     checks.push({ id, item, ok, next, ...details })
@@ -76,7 +76,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
   }
   for (const route of config?.routes ?? []) {
     if (route.orca) {
-      const problem = route.error ?? await checkOrca(findOrcaEntry(config.orcaEntry), route.orca, signal)
+      const problem = route.error ?? await makeOrcaWaker({ entry: findOrcaEntry(config.orcaEntry), target: route.orca, signal }).check(route.orca)
       add('orca_target', `Orca bot 路由 ${route.name}`, !problem, problem ??
         (route.orca.chat ? '本机 Orca CLI 和指定会话可用。' : '本机 Orca CLI 可用，已解析当前 Home 会话。'))
     } else {

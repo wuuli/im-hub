@@ -210,3 +210,16 @@ test('Lark adapter checks message access and searches groups as the user', async
   assert.deepEqual(calls.map((args) => args.slice(0, 2)), [['api', 'GET'], ['im', '+chat-search'], ['api', 'GET']])
   assert.deepEqual(await lark.findChats('无匹配'), { candidates: [], hasMore: false })
 })
+
+test('doctor passes the configured endpoint and normalized send target to the read-only waker check', async (t) => {
+  const { root, save } = fixture(t)
+  const chat = '00000000-0000-4000-8000-000000000010'
+  save({ orcaCliEntry: 'fixture-cli', routes: [{ name: 'fixture', orcaBot: 'bot:fixture', orcaChat: chat }] })
+  const calls = []
+  const report = await diagnostic(root, { makeOrcaWaker(options) { return { async check(target) {
+    calls.push([options.entry, target]); assert.deepEqual(options.target, target)
+    return '查询目标 Orca 会话失败（ENOENT）。'
+  } } } })
+  assert.deepEqual(calls, [['fixture-cli', { bot: 'bot:fixture', chat }]])
+  assert.match(byId(report).orca_target.next, /ENOENT/)
+})

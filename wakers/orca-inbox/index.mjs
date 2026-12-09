@@ -1,3 +1,4 @@
+import { readOrca, OrcaReadError } from '../orca-read.mjs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { InputError } from '../../config.mjs'
@@ -49,7 +50,15 @@ export function createSubscriptionOrca({ entry, signal, invoke = execute }) {
       return { id: bot.id, name: bot.name, chats: containingChat.chats }
     },
     async checkRegistration(bot, automationId) {
-      const { result } = await call(['automations', 'show', automationId])
+      let result
+      try {
+        result = await readOrca(entry, ['automations', 'show', automationId, ...baseArgs], {
+          env: backgroundEnv, signal, timeout: 25_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024
+        }, invoke)
+      } catch (error) {
+        if (!(error instanceof OrcaReadError)) throw error
+        throw new InputError(`查询 Orca 自动化失败（${error.message}）。`)
+      }
       const automation = result?.automation ?? result
       if (automation?.id !== automationId || automation.bot?.botId !== bot.id) {
         throw new InputError('自动化必须存在且属于登记的 bot。')
