@@ -1,86 +1,34 @@
+import { hubMessage, deliveryResult, notificationEvent, updatePayload } from './message.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { DEFAULT_BATCH, DEFAULT_POST_TIMEOUT_MS } from './config.mjs'
-import { isChatId, isMessageId, isOpenId, isThreadId, LarkError, SEARCH_TYPES } from './lark.mjs'
+import { createLarkSource, isMessageId, LarkError, SEARCH_TYPES } from './sources/lark-cli/index.mjs'
 import { deliveryEvidence } from './orca-history.mjs'
 import { ORCA_BATCH_LIMIT } from './orca-delivery.mjs'
 import { matchesRoute } from './routes.mjs'
 import { StateError, VERIFY_DELAY_MS } from './state.mjs'
-import { createSubscriptionPoller, createWatch, DEFAULT_TOPIC_LIMIT, updatePayload } from './watch.mjs'
+import { DEFAULT_TOPIC_LIMIT } from './watch.mjs'
 
 const LOOKBACK_MS = 60_000
 const HOUR_LIMIT = 150
 const MAX_RETRIES = 2
 const MAX_BATCH = 50
-const MAX_LARK_REQUESTS = 20
+const MAX_SOURCE_REQUESTS = 20
 const DELIVERY_WINDOW_MS = 60_000
 const CONCURRENT_CONVERSATIONS = 3
-const DEFINITE_CONNECT_FAILURES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'])
 
-const isPosition = (value) => /^\d{1,16}$/.test(String(value))
-const appLinkHost = (brand) => brand === 'lark' ? 'applink.larksuite.com' : 'applink.feishu.cn'
+
+export { toEvent } from './sources/lark-cli/events.mjs'
 export const isoTime = (time) => new Date(time).toISOString()
 
-function messageTime(value) {
-  if (typeof value !== 'number' && typeof value !== 'string') return NaN
-  if (/^\d{10}$/.test(value)) return Number(value) * 1000
-  if (/^\d{13}$/.test(value)) return Number(value)
-  return Date.parse(value)
-}
-
-function messageLink(message, brand) {
-  if (brand !== 'feishu' && brand !== 'lark') return undefined
-  const host = appLinkHost(brand)
-  if (isThreadId(message.thread_id) && isPosition(message.thread_message_position)) {
-    const params = new URLSearchParams({
-      openthreadid: message.thread_id,
-      openchatid: message.chat_id,
-      open_thread_id: message.thread_id,
-      open_chat_id: message.chat_id,
-      thread_position: message.thread_message_position
-    })
-    return `https://${host}/client/thread/open?${params}`
-  }
-  if (isPosition(message.message_position)) {
-    return `https://${host}/client/chat/open?openChatId=${message.chat_id}&position=${message.message_position}`
-  }
-  return `https://${host}/client/chat/open?openChatId=${message.chat_id}`
-}
-
-export function toEvent(message, type, auth, { start, end, baseline, includeOwnWatchedMessages }) {
-  const sender = message?.sender
-  if (sender?.sender_type !== 'user' || !isOpenId(sender.id) || message.deleted) return
-  if (type === 'mentioned' && (message.chat_type === 'p2p' ||
-      !message.mentions?.some((mention) => mention?.id === auth.ownerId))) return
-  if (type === 'direct_message' && (sender.id === auth.ownerId ||
-      (message.chat_type && message.chat_type !== 'p2p'))) return
-  if (type === 'watched' && sender.id === auth.ownerId && !includeOwnWatchedMessages) return
-  const time = messageTime(message.create_time)
-  if (!isMessageId(message.message_id) || !isChatId(message.chat_id) || !Number.isFinite(time) ||
-      time < Math.max(start, baseline) || time >= end) return
-
-  return {
-    type,
-    chat_id: message.chat_id,
-    message_id: message.message_id,
-    ...(isThreadId(message.thread_id) && { thread_id: message.thread_id }),
-    ...(isMessageId(message.root_id) ? { root_id: message.root_id } :
-      type !== 'direct_message' && isMessageId(message.parent_id) && { root_id: message.parent_id }),
-    sender_open_id: sender.id,
-    time: isoTime(time),
-    message_link: messageLink(message, auth.brand),
-    ...(type === 'watched' && { chatLink: `https://${appLinkHost(auth.brand)}/client/chat/open?openChatId=${message.chat_id}` })
-  }
-}
-
-function pendingBatches(rows, { quietMs, maxWaitMs, maxMessages }) {
+function pendingBatches(rows, { quietMs, maxWaitMs, maxMessages }, account) {
   const groups = new Map()
   for (const row of rows) {
-    const { type, chat_id, thread_id, root_id } = row.event
-    const update = type === 'chat_update' || type === 'thread_update'
-    const topic = type === 'direct_message' ? null : thread_id ?? root_id ?? null
-    const key = JSON.stringify([type, chat_id, topic])
+    const message = hubMessage(row.event, account)
+    const { kind, conversation, source } = message
+    const update = kind === 'watched' || kind === 'thread_update'
+    const key = JSON.stringify([source, kind, conversation.parent, conversation.id])
     if (!groups.has(key)) groups.set(key, { key, rows: [], update })
-    groups.get(key).rows.push(row)
+    groups.get(key).rows.push({ ...row, message })
   }
   for (const group of groups.values()) {
     const { rows } = group
@@ -107,44 +55,10 @@ function notificationPayload(events, overflow) {
   }
 }
 
-function retryDelay(header, now) {
-  if (!header) return 0
-  const seconds = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now
-  return Math.max(0, seconds || 0)
-}
-
-export function createWebhook(url, signal, fetcher = fetch, now = Date.now, timeout = DEFAULT_POST_TIMEOUT_MS) {
-  return async (payload) => {
-    signal.throwIfAborted()
-    try {
-      const result = await fetcher(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-        redirect: 'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)])
-      })
-      result.body?.cancel().catch(() => {})
-      return {
-        ok: result.ok,
-        reason: `HTTP ${result.status}`,
-        retry: result.status === 429,
-        ...(result.status === 408 || result.status >= 500 ? { ambiguous: true } : {}),
-        retryDelay: retryDelay(result.headers.get('retry-after'), now())
-      }
-    } catch (error) {
-      signal.throwIfAborted()
-      const rejected = DEFINITE_CONNECT_FAILURES.has(error?.cause?.code)
-      return {
-        ok: false, retry: rejected, ambiguous: !rejected,
-        reason: rejected ? '连接未建立' : '连接中断或超时，结果待确认'
-      }
-    }
-  }
-}
+export { createWebhook } from './wakers/webhook/index.mjs'
 
 export function createChecker({
-  lark, state, post, signal, log, since = null, pageLimit = 1,
+  lark, source: suppliedSource, state, post, signal, log, since = null, pageLimit = 1,
   watchLogin = false, now = Date.now, pause = sleep, watchChats = [], topicLimit = DEFAULT_TOPIC_LIMIT,
   routes = post ? [{ name: 'default', post }] : [], batch = DEFAULT_BATCH, backgroundDelivery = false,
   postTimeoutMs = DEFAULT_POST_TIMEOUT_MS, readHistory
@@ -158,20 +72,24 @@ export function createChecker({
     const unmatched = state.admit(events, time, checkpoints, matchNames, now(), subscriptionCheckpoints)
     for (const { type, message_id } of unmatched) log(`${type} ${message_id} 没有匹配的路由。`)
   }
-  const watch = enabled ? createWatch({ lark, state, watchChats, topicLimit, toEvent, messageTime, log, admit, matchNames,
-    includeOwnWatchedMessages: routes.some((route) => route.includeOwnWatchedMessages) }) : null
-  const pollSubscriptions = enabled ? createSubscriptionPoller({ lark, state, toEvent, messageTime, admit, log }) : null
+  const previewSeen = new Map()
+  const source = suppliedSource ?? createLarkSource({ lark, state: enabled ? state : { get: state?.get,
+    has: (id) => state?.has(id) || previewSeen.has(id) }, watchChats, topicLimit, log, enabled,
+    includeOwnWatchedMessages: routes.some((route) => route.includeOwnWatchedMessages) })
   let baseline = since ?? state?.get('baseline') ?? null
   let cursor = since ?? state?.get('cursor') ?? null
   let loginExpiry = watchLogin ? state?.get('loginExpiry') : null
-  let scan
-  const previewSeen = new Map()
+  let initialized = false
   const verificationTarget = ({ automationId, orca }) => orca ? `orca:${orca.bot}:${orca.chat ?? 'home'}` : automationId
-  const routeBatch = (route) => route.orca ? { ...batch, maxMessages: Math.min(ORCA_BATCH_LIMIT, batch.maxMessages) } : batch
+  const routeBatch = (route) => ({ ...batch,
+    maxMessages: Math.min(batch.maxMessages, route.waker?.capabilities.batch_max ?? (route.orca ? ORCA_BATCH_LIMIT : MAX_BATCH)) })
 
-  function postRoute(route, payload, events) {
+  async function postRoute(route, payload, events) {
     const persist = route.orca ? (input) => state.prepareOrcaAttempt(route.name, events[0], input) : undefined
-    return route.post(payload, events, persist)
+    if (!route.waker) return deliveryResult(await route.post(payload, events.map((event) => event.key ? notificationEvent(event) : event), persist))
+    const account = state.get('identity')?.ownerId
+    return route.waker.deliver({ route: route.name, messages: events.map((event) => hubMessage(event, account)),
+      context: null, payload, persist })
   }
 
   async function tryDelivery(route, events, payload, quotaBatch, limit, update, deadline) {
@@ -188,17 +106,17 @@ export function createChecker({
       if (quotaBatch && attempt === 0) log(`路由 ${name} 接近小时限额，合并提醒「还有 ${events.length} 条」。`)
       const result = await postRoute(route, payload, events)
       if (result.ok) {
-        state.deliver(name, now(), events, watch.deliveryCheckpoints, result.receipt)
+        state.deliver(name, now(), events, source.deliveryCheckpoints, result.receipt)
         return true
       }
       reason = result.reason
       if (orca) {
-        state.failVerification(name, events[0], Boolean(result.requestId), now() + VERIFY_DELAY_MS, result)
+        state.failVerification(name, events[0], Boolean(result.request_id), now() + VERIFY_DELAY_MS, result)
         log(`路由 ${name} 投递未获 Accepted 回执（${reason}），共 ${events.length} 条。`)
         return false
       }
       ambiguous = result.ambiguous === true
-      if (update || !result.retry || attempt === MAX_RETRIES ||
+      if (update || !result.retryable || attempt === MAX_RETRIES ||
           state.attempts(now(), name) >= limit || result.retryDelay > 4_000) break
       const delay = Math.max(500 * 2 ** attempt, result.retryDelay ?? 0)
       if (now() + delay + postTimeoutMs > deadline) break
@@ -222,7 +140,7 @@ export function createChecker({
     let rejected
     while (true) {
       while (!rejected && active.size < CONCURRENT_CONVERSATIONS && now() + postTimeoutMs <= deadline) {
-        const group = pendingBatches(state.pending(name), limits).find(({ key }) => !active.has(key))
+        const group = pendingBatches(state.pending(name), limits, state.get('identity')?.ownerId).find(({ key }) => !active.has(key))
         if (!group) break
         const remaining = HOUR_LIMIT - state.attempts(now(), name)
         if (remaining <= 0) {
@@ -234,8 +152,9 @@ export function createChecker({
         if (dueAt > now()) break
         const quotaBatch = !update && canAggregate && (remaining === 1 || deferred)
         const size = quotaBatch && !route.orca ? MAX_BATCH : limits.maxMessages
-        const events = rows.slice(0, size).map(({ event }) => event)
-        const payload = update ? updatePayload(events) : notificationPayload(events, quotaBatch || (canAggregate && events.length > 1))
+        const events = rows.slice(0, size).map(({ message }) => message)
+        const wire = events.map(notificationEvent)
+        const payload = update ? updatePayload(wire) : notificationPayload(wire, quotaBatch || (canAggregate && events.length > 1))
         const limit = !update && canAggregate && !quotaBatch ? HOUR_LIMIT - 1 : HOUR_LIMIT
         active.set(key, tryDelivery(route, events, payload, quotaBatch, limit, update, deadline)
           .then((delivered) => { if (!delivered) failures += 1 }, (error) => { rejected ??= error })
@@ -293,9 +212,9 @@ export function createChecker({
     const { name } = route
     signal.throwIfAborted()
     if (!state.beginReplay(now(), name, batch, HOUR_LIMIT)) return 'deferred'
-    const result = await route.post(batch.payload)
+    const result = await postRoute(route, batch.payload, batch.events)
     if (result.ok) {
-      state.deliver(name, now(), batch.events, watch.deliveryCheckpoints)
+      state.deliver(name, now(), batch.events, source.deliveryCheckpoints)
       log(`路由 ${name} 补投已送达 ${batch.events.length} 条。`)
       return 'delivered'
     }
@@ -304,24 +223,28 @@ export function createChecker({
     return result.ambiguous ? 'pending' : 'failed'
   }
 
+  function historyFor(route, since) {
+    return route.waker ? route.waker.verify(route, since) : readHistory(route.automationId, since)
+  }
+
   async function verify(route) {
     const { name, automationId, replayOrca } = route
-    if (replayOrca) {
+    if (replayOrca || route.waker?.id === 'orca-send') {
       const due = state.dueBatches(name, verificationTarget(route), now())
       for (const batch of due.slice(0, CONCURRENT_CONVERSATIONS)) {
         if (!batch.orcaRequestId || !batch.orcaInput || !state.beginReplay(now(), name, batch, HOUR_LIMIT)) continue
-        const result = await replayOrca(batch.orcaInput, batch.orcaRequestId)
-        if (result.ok) state.deliver(name, now(), batch.events, watch.deliveryCheckpoints, result.receipt)
+        const result = route.waker ? await route.waker.verify(batch, batch.from) : await replayOrca(batch.orcaInput, batch.orcaRequestId)
+        if (result.ok) state.deliver(name, now(), batch.events, source.deliveryCheckpoints, result.receipt)
         else state.failVerification(name, batch.events[0], false, now(), result)
         log(`路由 ${name} 重放核实${result.ok ? '已获 Accepted 回执' : '未获 Accepted 回执'}，共 ${batch.events.length} 条。`)
       }
       return
     }
-    if (!automationId || !readHistory) return
+    if (!automationId || !(route.waker?.verify || readHistory)) return
     const due = state.dueBatches(name, automationId, now())
     const late = state.lateBatches(name, automationId, now())
     if (!due.length && !late.length) return
-    const history = await readHistory(automationId, Math.min(...[...due, ...late].map(({ from }) => from)))
+    const history = await historyFor(route, Math.min(...[...due, ...late].map(({ from }) => from)))
     for (const { message_id } of late) {
       if (!history?.received.has(message_id)) continue
       const createdAt = history.runTimes?.get(message_id)
@@ -333,7 +256,7 @@ export function createChecker({
     for (const batch of due) {
       const evidence = deliveryEvidence(history, batch)
       if (evidence === 'received') {
-        state.deliver(name, now(), batch.events, watch.deliveryCheckpoints)
+        state.deliver(name, now(), batch.events, source.deliveryCheckpoints)
         log(`路由 ${name} 核实已送达 ${batch.events.length} 条。`)
       } else if (evidence === 'absent' && batch.resent) {
         state.failVerification(name, batch.events[0], false, now())
@@ -351,16 +274,16 @@ export function createChecker({
   }
 
   async function replayHeld(route, batch) {
-    if (!readHistory || batch.automationId !== route.automationId) return 'unavailable'
+    if (!(route.waker?.verify || readHistory) || batch.automationId !== route.automationId) return 'unavailable'
     if (now() < batch.nextCheck) return 'waiting'
-    const evidence = deliveryEvidence(await readHistory(route.automationId, batch.from), batch)
-    if (evidence === 'received') state.deliver(route.name, now(), batch.events, watch.deliveryCheckpoints)
+    const evidence = deliveryEvidence(await historyFor(route, batch.from), batch)
+    if (evidence === 'received') state.deliver(route.name, now(), batch.events, source.deliveryCheckpoints)
     if (evidence !== 'absent') return evidence
     return replay(route, batch)
   }
 
   async function handleLoginExpiry(checked) {
-    scan = null
+    source.reset?.()
     const isNew = !loginExpiry
     if (isNew) {
       loginExpiry = { time: isoTime(checked) }
@@ -379,7 +302,7 @@ export function createChecker({
       const event = { message_id: id }
       const result = await postRoute(route, payload, [event])
       if (result.ok) state.deliver(name, now(), [event], undefined, result.receipt)
-      else if (target) state.failVerification(name, event, orca ? Boolean(result.requestId) : result.ambiguous === true,
+      else if (target) state.failVerification(name, event, orca ? Boolean(result.request_id) : result.ambiguous === true,
         now() + VERIFY_DELAY_MS, orca ? result : undefined)
       log(`路由 ${name} 登录失效提醒${result.ok ? '已送达' : '未获成功响应'}。`)
       return 0
@@ -394,53 +317,6 @@ export function createChecker({
     log('飞书用户登录已恢复，继续搜索。')
   }
 
-  async function collectSearch(auth, checked, onRequest) {
-    if (!scan && checked <= cursor) return true
-    scan ??= {
-      start: Math.max(0, cursor - LOOKBACK_MS),
-      end: checked,
-      baseline,
-      ownerId: auth.ownerId,
-      appId: auth.appId,
-      pages: new Map(SEARCH_TYPES.map((type) => [type, undefined])),
-      events: new Map()
-    }
-    if (scan.ownerId !== auth.ownerId || scan.appId !== auth.appId) {
-      throw new LarkError('轮询期间飞书身份发生变化。', 'identity')
-    }
-    for (const [type, pageToken] of scan.pages) {
-      if (pageToken === null) continue
-      const { messages, nextPage } = await lark.search(type, { ...scan, pageToken, pageLimit, onRequest })
-      for (const message of messages) {
-        const event = toEvent(message, type, auth, scan)
-        if (event && !state?.has(event.message_id) && !previewSeen.has(event.message_id)) {
-          scan.events.set(event.message_id, event)
-        }
-      }
-      scan.pages.set(type, nextPage)
-    }
-    if ([...scan.pages.values()].some(Boolean)) {
-      log('本轮搜索到达分页上限，保留游标。')
-      return false
-    }
-    const events = [...scan.events.values()].sort((left, right) => left.time.localeCompare(right.time))
-    if (enabled) {
-      admit(events, scan.end)
-    } else {
-      for (const event of events) {
-        log(`${event.message_id} ${event.sender_open_id} ${event.time}`)
-        previewSeen.set(event.message_id, Date.parse(event.time))
-      }
-      for (const [id, time] of previewSeen) {
-        if (time < scan.end - LOOKBACK_MS) previewSeen.delete(id)
-      }
-    }
-    log(`搜索窗口 ${isoTime(scan.start)} 至 ${isoTime(scan.end)}，命中 ${events.length} 条。`)
-    cursor = scan.end
-    scan = null
-    return true
-  }
-
   async function pollRound(onRequest, canRequest, canPollSubscription) {
     signal.throwIfAborted()
     const started = now()
@@ -448,12 +324,10 @@ export function createChecker({
     if (enabled) state.subscriptions.prune(checked)
     let complete
     try {
-      const auth = await lark.auth()
-      const identity = state?.get('identity')
-      if (identity && (identity.ownerId !== auth.ownerId || identity.appId !== auth.appId)) {
-        throw new LarkError('当前飞书身份与此状态目录不匹配。', 'identity')
-      }
-      watch?.initialize(orcaEnabled ? started : checked)
+      const auth = initialized ? await source.health() : await source.init()
+      initialized = true
+      const changed = source.watchGroups?.(orcaEnabled ? started : checked)
+      if (changed) state.configureWatchGroups(changed.groups, changed.added, matchNames)
       if (cursor === null) {
         recoverLogin()
         baseline = cursor = orcaEnabled ? started : checked
@@ -464,23 +338,38 @@ export function createChecker({
         log(`首次游标 ${isoTime(cursor)}${enabled ? '' : '（预览）'}。`)
         return { complete: true, failures: 0 }
       }
-      if (!scan && checked <= cursor) {
+      if (!source.scanning && checked <= cursor) {
         if (loginExpiry) return { complete: false, failures: 0, loginExpired: true }
       }
-      const searched = Boolean(scan) || checked > cursor
+      const searched = source.scanning || checked > cursor
       const subscriptions = enabled ? state.subscriptions.list(checked) : []
-      await pollSubscriptions?.(subscriptions, checked, auth, onRequest, canPollSubscription)
-      complete = await collectSearch(auth, checked, onRequest)
-      await watch?.poll(checked, auth, onRequest, canRequest, subscriptions.length > 0)
+      const round = { auth, checked, baseline, cursor, pageLimit, onRequest, canRequest, canPollSubscription, subscriptions }
+      complete = true
+      for (;;) {
+        const { events, cursors } = await source.poll(round)
+        if (cursors.done) break
+        if (cursors.complete === false) complete = false
+        if (enabled) admit(events, cursors.time, cursors.checkpoints, cursors.subscriptions)
+        else for (const event of events) {
+          log(`${event.id} ${event.sender.id} ${event.time}`)
+          previewSeen.set(event.id, Date.parse(event.time))
+        }
+        if (cursors.time !== undefined) {
+          cursor = cursors.time
+          for (const [id, time] of previewSeen) if (time < cursor - LOOKBACK_MS) previewSeen.delete(id)
+        }
+        if (!cursors.more) break
+      }
       if (searched && enabled) {
         state.set('login', { status: 'verified', at: isoTime(checked) })
       }
     } catch (error) {
       if (error instanceof LarkError) {
-        if (enabled) state.set('login', { status: error.kind === 'auth' ? 'invalid' : error.kind,
+        const status = error.kind === 'invalid' ? (['setup', 'identity'].includes(error.outcome) ? error.outcome : 'transient') : error.kind
+        if (enabled) state.set('login', { status: status === 'auth' ? 'invalid' : status,
           at: isoTime(checked), reason: error.message })
         if (watchLogin && error.kind === 'auth') return handleLoginExpiry(checked)
-        if (loginExpiry && error.kind === 'transient') {
+        if (loginExpiry && status === 'transient') {
           log(error.message)
           return { complete: false, failures: 0, loginExpired: true }
         }
@@ -494,14 +383,14 @@ export function createChecker({
   async function poll() {
     let requests = 0
     try {
-      return await pollRound(() => { requests += 1 }, () => requests < MAX_LARK_REQUESTS,
-        () => requests < MAX_LARK_REQUESTS - 2 * SEARCH_TYPES.length * pageLimit)
+      return await pollRound(() => { requests += 1 }, () => requests < MAX_SOURCE_REQUESTS,
+        () => requests < MAX_SOURCE_REQUESTS - 2 * SEARCH_TYPES.length * pageLimit)
     } finally {
       log(`本轮飞书请求 ${requests} 次。`)
     }
   }
 
-  return { start, poll, flush, nextDeliveryAt, verify, replayHeld }
+  return { start, poll, flush, nextDeliveryAt, verify, replayHeld, close: source.close }
 }
 
 export function legacyReplayInfo(rows) {

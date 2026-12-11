@@ -246,3 +246,12 @@ test('accepted runs report closed sessions and unclaimed events stop waking afte
   assert.equal(fake.calls().length, 1 + MAX_WAKES)
   assert.equal(store.take(botA, time)[0].message_id, 'om_unclaimed')
 })
+
+test('inbox registration reports an upstream lookup error separately from an ownership mismatch', async () => {
+  const orca = createSubscriptionOrca({ signal: new AbortController().signal, invoke: async () => {
+    throw Object.assign(new Error('private arguments'), { code: 1, stdout: JSON.stringify({
+      ok: false, error: { code: 'runtime_access_denied', message: 'private message' } }) })
+  } })
+  await assert.rejects(orca.checkRegistration({ id: botA }, automationId), (error) =>
+    /runtime_access_denied/.test(error.message) && !/private|属于/.test(error.message))
+})

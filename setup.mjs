@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { InputError, configure, editConfig } from './config.mjs'
-import { isChatId } from './lark.mjs'
+import { parseChat } from './sources/lark-cli/targets.mjs'
+export { parseChat }
 import { configureRoutes, parseWebhook } from './routes.mjs'
 
 export function systemClipboard(platform = process.platform, spawn = spawnSync) {
@@ -76,19 +77,6 @@ export function setWebhook({ root, lockConfig, clipboard = systemClipboard(), ro
   })
   const cleared = !clearClipboard || clipboard.clear(original)
   return { message: `路由 ${route ?? 'default'} 已配置`, exitCode: cleared ? 0 : 2 }
-}
-
-export function parseChat(input) {
-  input = input.trim()
-  if (isChatId(input)) return input
-  const link = URL.parse(input)
-  if (link?.protocol === 'https:' &&
-      /^(?:[a-z0-9-]+\.)*(?:feishu\.cn|larksuite\.com)$/i.test(link.hostname) &&
-      link.pathname === '/client/chat/open') {
-    const id = link.searchParams.get('openChatId')
-    if (isChatId(id)) return id
-  }
-  throw new InputError('请输入飞书群聊编号或含 openChatId 的群定位链接。邀请链接请改用 find-chat 搜群。')
 }
 
 function routeEntry(config, route) {

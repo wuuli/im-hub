@@ -1,3 +1,4 @@
+import { hubMessage, notificationEvent } from './message.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -28,6 +29,12 @@ function transaction(db, work) {
     throw error
   }
 }
+
+const ledgerId = (message) => message.source && message.source !== 'feishu' ? message.key : message.id ?? message.message_id
+
+const messageKey = (message) => message.key ?? `feishu:${message.message_id}`
+
+const cursorKeys = ['baseline', 'cursor', 'trackedTopics', 'watchGroups']
 
 function prepareSchema(db) {
   transaction(db, () => {
@@ -93,6 +100,34 @@ function prepareSchema(db) {
       DROP TABLE legacy_messages;
       DROP TABLE legacy_attempts;
     `)
+    if (!db.prepare('PRAGMA table_info(seen_messages)').all().some(({ name }) => name === 'source')) {
+      // Keep raw IDs readable and writable by the previous release. The unique
+      // source-qualified key also covers old inserts that omit the source column.
+      db.exec(`ALTER TABLE seen_messages RENAME TO old_seen;
+        CREATE TABLE seen_messages (message_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'feishu',
+          key TEXT GENERATED ALWAYS AS (source || ':' || message_id) VIRTUAL UNIQUE);
+        INSERT INTO seen_messages(message_id) SELECT message_id FROM old_seen;
+        DROP TABLE old_seen;
+        CREATE INDEX seen_raw_id ON seen_messages(message_id);`)
+    }
+    if (!db.prepare('PRAGMA table_xinfo(messages)').all().some(({ name }) => name === 'key')) {
+      // A rollback uses message_id directly in status, replay and delivery SQL.
+      // Preserve that spelling for Feishu while indexing the qualified identity.
+      db.exec(`ALTER TABLE messages ADD COLUMN key TEXT GENERATED ALWAYS AS
+        (CASE WHEN instr(message_id, ':') = 0 OR message_id LIKE 'login_expired:%'
+          THEN 'feishu:' || message_id ELSE message_id END) VIRTUAL;
+        ALTER TABLE messages ADD COLUMN sender_id TEXT;
+        CREATE UNIQUE INDEX messages_key_route ON messages(key, route);`)
+    }
+    // Old releases write unqualified checkpoints. Mirror those writes even when
+    // this process is stopped, so a second upgrade sees the rollback's progress.
+    for (const key of cursorKeys) {
+      const qualified = `feishu:${key}`
+      db.prepare('INSERT OR IGNORE INTO meta SELECT ?,value FROM meta WHERE key=?').run(qualified, key)
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS mirror_old_checkpoint AFTER INSERT ON meta
+      WHEN NEW.key IN (${cursorKeys.map((key) => `'${key}'`).join(',')})
+      BEGIN INSERT OR REPLACE INTO meta(key,value) VALUES ('feishu:' || NEW.key,NEW.value); END;`)
     if (!columns.includes('verification_id')) db.exec(`
       ALTER TABLE messages ADD COLUMN verification_id INTEGER;
       CREATE INDEX messages_verification ON messages (verification_id);
@@ -155,7 +190,9 @@ export function openState(directory, writable = false, acquireLock = writable) {
     WHERE a.route=m.route AND a.message_id=m.message_id AND a.outcome='closed')` : ''
   const queuedTime = columns.includes('queued_at_ms') ? 'm.queued_at_ms' : 'NULL'
   const selectMeta = db.prepare('SELECT value FROM meta WHERE key = ?')
-  const selectMessage = db.prepare(`SELECT 1 FROM ${legacy ? 'messages' : 'seen_messages'} WHERE message_id = ?`)
+  const qualifiedSeen = db.prepare('PRAGMA table_info(seen_messages)').all().some(({ name }) => name === 'source')
+  const selectMessage = qualifiedSeen ? db.prepare('SELECT 1 FROM seen_messages WHERE key = ?') :
+    db.prepare(`SELECT 1 FROM ${legacy ? 'messages' : 'seen_messages'} WHERE message_id = ?`)
   const countStatuses = db.prepare(`
     SELECT status, count(*) AS count FROM messages m
     WHERE ${legacy ? "? = 'default'" : 'route = ?'} ${excludeClosed} GROUP BY status
@@ -163,7 +200,10 @@ export function openState(directory, writable = false, acquireLock = writable) {
   const countAttempts = db.prepare(`
     SELECT count(*) AS count FROM attempts WHERE ${legacy ? "? = 'default'" : 'route = ?'} AND at_ms > ?
   `)
-  const get = (key) => parseStateJson(selectMeta.get(key)?.value ?? 'null')
+  function get(key) {
+    const row = cursorKeys.includes(key) ? selectMeta.get(`feishu:${key}`) ?? selectMeta.get(key) : selectMeta.get(key)
+    return parseStateJson(row?.value ?? 'null')
+  }
   const set = (key, value) => {
     db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, JSON.stringify(value))
   }
@@ -173,10 +213,10 @@ export function openState(directory, writable = false, acquireLock = writable) {
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(route, automationId, JSON.stringify(payload), from, nextCheck, status)
     const attach = db.prepare(`
-      UPDATE messages SET verification_id = ? WHERE route = ? AND message_id = ? AND verification_id IS NULL
+      UPDATE messages SET verification_id = ? WHERE route = ? AND key = ? AND verification_id IS NULL
     `)
     for (const event of events) {
-      if (!attach.run(lastInsertRowid, route, event.message_id).changes) throw new StateError('消息已属于一个核实批次。')
+      if (!attach.run(lastInsertRowid, route, messageKey(event)).changes) throw new StateError('消息已属于一个核实批次。')
     }
     return lastInsertRowid
   }
@@ -230,7 +270,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
     },
     get,
     set,
-    has: (id) => Boolean(selectMessage.get(id)),
+    has: (id, source = 'feishu') => Boolean(selectMessage.get(qualifiedSeen ? `${source}:${id}` : id)),
     close() {
       try {
         db.close()
@@ -260,29 +300,33 @@ export function openState(directory, writable = false, acquireLock = writable) {
     },
     subscriptions,
     admit(events, time, checkpoints, matchRoutes, queuedAt = null, subscriptionCheckpoints = []) {
-      const see = db.prepare('INSERT OR IGNORE INTO seen_messages (message_id) VALUES (?)')
+      const see = db.prepare('INSERT OR IGNORE INTO seen_messages (source, message_id) VALUES (?, ?)')
       const insert = db.prepare(`
-        INSERT INTO messages (message_id, route, status, payload, update_key, queued_at_ms)
-        VALUES (?, ?, 'queued', ?, ?, ?)
+        INSERT INTO messages (message_id, route, status, payload, update_key, queued_at_ms, sender_id)
+        VALUES (?, ?, 'queued', ?, ?, ?, ?)
       `)
       return transaction(db, () => {
         const unmatched = []
         const at = queuedAt ?? Date.now()
         const active = subscriptions.list(at)
-        for (const { updateKey, subscriptionOnly, senderOpenId, ...event } of events) {
+        for (const input of events) {
+          const message = input.key ? input : hubMessage(input)
+          const { updateKey, subscriptionOnly } = message
+          const event = notificationEvent(message)
           const subscription = matchingSubscription(event, active)
           if (!subscription && subscriptionOnly) continue
-          if (!see.run(event.message_id).changes) continue
+          if (!see.run(message.source, message.id).changes) continue
           if (subscription) {
             const type = subscription.kind === 'thread' && event.type === 'chat_update' ? 'thread_update' : event.type
             subscriptions.enqueue(subscription.bot_id, {
-              ...event, type, sender_open_id: event.sender_open_id ?? senderOpenId
+              ...event, type, sender_open_id: message.sender.id
             }, at + 1000)
             continue
           }
-          const routes = matchRoutes(event)
+          const routes = matchRoutes(input.key ? message : event)
           if (routes.length === 0) unmatched.push(event)
-          for (const route of routes) insert.run(event.message_id, route, JSON.stringify(event), updateKey ?? null, queuedAt)
+          const storedId = ledgerId(message)
+          for (const route of routes) insert.run(storedId, route, JSON.stringify(event), updateKey ?? null, queuedAt, message.sender.id)
         }
         if (time !== undefined) set('cursor', time)
         for (const [key, value] of checkpoints) set(key, value)
@@ -396,12 +440,14 @@ export function openState(directory, writable = false, acquireLock = writable) {
     },
     pending(route) {
       return db.prepare(`
-        SELECT payload, queued_at_ms, status FROM messages
+        SELECT payload, queued_at_ms, status, message_id, ${columns.includes('sender_id') ? 'sender_id' : 'NULL AS sender_id'} FROM messages
         WHERE route = ? AND status IN ('queued', 'deferred') ORDER BY rowid
-      `).all(route).map(({ payload, queued_at_ms, status }) => ({
-        event: parseStateJson(payload), queuedAt: queued_at_ms,
-        deferred: status === 'deferred'
-      }))
+      `).all(route).map(({ payload, queued_at_ms, status, message_id, sender_id }) => {
+        const event = parseStateJson(payload)
+        if (sender_id && !event.sender_open_id) event.senderOpenId = sender_id
+        if (message_id !== event.message_id) event.source = message_id.split(':', 1)[0]
+        return { event, queuedAt: queued_at_ms, deferred: status === 'deferred' }
+      })
     },
     defer(route) {
       return db.prepare("UPDATE messages SET status = 'deferred' WHERE route = ? AND status = 'queued'").run(route).changes
@@ -414,18 +460,18 @@ export function openState(directory, writable = false, acquireLock = writable) {
         if (countAttempts.get(route, now - HOUR_MS).count >= limit) return false
         if (first) {
           const begin = db.prepare(`
-            UPDATE messages SET status = 'processing' WHERE message_id = ? AND route = ?
+            UPDATE messages SET status = 'processing' WHERE key = ? AND route = ?
               AND status IN ('queued', 'deferred')
           `)
           for (const event of events) {
-            if (!begin.run(event.message_id, route).changes) throw new StateError('消息已经进入投递流程。')
+            if (!begin.run(messageKey(event), route).changes) throw new StateError('消息已经进入投递流程。')
           }
           if (verification) attachBatch(route, { ...verification, from: now, nextCheck: now + VERIFY_DELAY_MS }, events)
         } else if (verification) {
           db.prepare(`
             UPDATE verification_batches SET coverage_from_ms = ?, next_check_ms = ?
-            WHERE id = (SELECT verification_id FROM messages WHERE route = ? AND message_id = ?)
-          `).run(now, now + VERIFY_DELAY_MS, route, events[0].message_id)
+            WHERE id = (SELECT verification_id FROM messages WHERE route = ? AND key = ?)
+          `).run(now, now + VERIFY_DELAY_MS, route, messageKey(events[0]))
         }
         db.prepare('INSERT INTO attempts (route, at_ms) VALUES (?, ?)').run(route, now)
         return true
@@ -446,14 +492,14 @@ export function openState(directory, writable = false, acquireLock = writable) {
     },
     prepareOrcaAttempt(route, event, input) {
       const result = db.prepare(`UPDATE verification_batches SET orca_input=?
-        WHERE status='pending' AND id=(SELECT verification_id FROM messages WHERE route=? AND message_id=?)`)
-        .run(JSON.stringify(input), route, event.message_id)
+        WHERE status='pending' AND id=(SELECT verification_id FROM messages WHERE route=? AND key=?)`)
+        .run(JSON.stringify(input), route, messageKey(event))
       if (!result.changes) throw new StateError('缺少 Orca 在途投递记录。')
     },
     failVerification(route, event, ambiguous, nextCheck, orcaResult) {
       transaction(db, () => {
-        const { verification_id: id } = db.prepare('SELECT verification_id FROM messages WHERE route = ? AND message_id = ?')
-          .get(route, event.message_id)
+        const { verification_id: id } = db.prepare('SELECT verification_id FROM messages WHERE route = ? AND key = ?')
+          .get(route, messageKey(event))
         if (!id) return
         db.prepare("UPDATE messages SET status = 'unconfirmed' WHERE verification_id = ? AND status = 'processing'").run(id)
         db.prepare(`UPDATE verification_batches SET status = ?, next_check_ms = ?,
@@ -461,7 +507,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
           .run(ambiguous ? 'pending' : 'failed', nextCheck, Number(!ambiguous), nextCheck + HOUR_MS, id)
         if (orcaResult) db.prepare(`UPDATE verification_batches
           SET orca_request_id=COALESCE(?,orca_request_id), orca_input=CASE WHEN ? THEN orca_input END WHERE id=?`)
-          .run(orcaResult.requestId ?? null, Number(ambiguous), id)
+          .run(orcaResult.request_id ?? orcaResult.requestId ?? null, Number(ambiguous), id)
       })
     },
     beginLoginExpiryNotice(now, limit, route, expiry, id, payload, automationId) {
@@ -482,24 +528,24 @@ export function openState(directory, writable = false, acquireLock = writable) {
       db.prepare('DELETE FROM attempts WHERE at_ms <= ?').run(now - HOUR_MS)
     },
     deliver(route, deliveredAt, events, deliveryCheckpoints, orcaReceipt) {
-      const alreadyDelivered = db.prepare("SELECT 1 FROM messages WHERE message_id = ? AND status = 'delivered' LIMIT 1")
+      const alreadyDelivered = db.prepare("SELECT 1 FROM messages WHERE key = ? AND status = 'delivered' LIMIT 1")
       const finish = db.prepare(`
-        UPDATE messages SET status = 'delivered' WHERE message_id = ? AND route = ? AND status IN ('processing', 'unconfirmed')
+        UPDATE messages SET status = 'delivered' WHERE key = ? AND route = ? AND status IN ('processing', 'unconfirmed')
       `)
       const finishBatch = db.prepare(`
         UPDATE verification_batches SET status = 'delivered'
-        WHERE id = (SELECT verification_id FROM messages WHERE message_id = ? AND route = ?)
+        WHERE id = (SELECT verification_id FROM messages WHERE key = ? AND route = ?)
       `)
       transaction(db, () => {
-        const firstDeliveries = deliveryCheckpoints && events.filter(({ message_id, type }) =>
-          type !== 'mentioned' || !alreadyDelivered.get(message_id))
-        for (const event of events) finish.run(event.message_id, route)
-        finishBatch.run(events[0].message_id, route)
+        const firstDeliveries = deliveryCheckpoints && events.filter((message) =>
+          (message.kind ?? message.type) !== 'mentioned' || !alreadyDelivered.get(messageKey(message)))
+        for (const event of events) finish.run(messageKey(event), route)
+        finishBatch.run(messageKey(events[0]), route)
         if (orcaReceipt) db.prepare(`UPDATE verification_batches
           SET orca_message_id=?, orca_request_id=?, orca_receipt=?, orca_input=NULL
-          WHERE id=(SELECT verification_id FROM messages WHERE message_id=? AND route=?)`)
-          .run(orcaReceipt.messageId ?? null, orcaReceipt.requestId, JSON.stringify(orcaReceipt), events[0].message_id, route)
-        const checkpoints = firstDeliveries?.length ? deliveryCheckpoints(firstDeliveries, deliveredAt) : []
+          WHERE id=(SELECT verification_id FROM messages WHERE key=? AND route=?)`)
+          .run(orcaReceipt.messageId ?? null, orcaReceipt.requestId, JSON.stringify(orcaReceipt), messageKey(events[0]), route)
+        const checkpoints = firstDeliveries?.length ? deliveryCheckpoints(firstDeliveries.map((message) => message.key ? notificationEvent(message) : message), deliveredAt) : []
         for (const [key, value] of checkpoints) set(key, value)
         set(`lastDelivery:${route}`, new Date(deliveredAt).toISOString())
       })

@@ -1,3 +1,5 @@
+import { createLarkSource } from './sources/lark-cli/index.mjs'
+import { inboxWaker } from './wakers/orca-inbox/index.mjs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { userInfo } from 'node:os'
@@ -153,7 +155,7 @@ export async function executeOperation(args, { root, signal, print = console.log
   if (command === 'find-chat') {
     const config = configure(readLocalConfig(root) ?? {})
     const lark = larkClient(config, signal)
-    const { candidates, hasMore } = await lark.findChats(args.query)
+    const { candidates, hasMore } = await createLarkSource({ lark }).resolve(args.query)
     for (const { id, name, members } of candidates) {
       const label = name.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/https?:\/\/\S+/gi, '（链接已隐藏）')
       print(`${id}\t${label}\t${members === null ? '人数不可见' : `${members} 人`}`)
@@ -170,7 +172,7 @@ export async function executeOperation(args, { root, signal, print = console.log
     try {
       const store = state?.subscriptions
       if (command === 'wake') {
-        const sessionId = await orca.checkRegistration(bot, args.target)
+        const sessionId = await inboxWaker(orca).check({ bot, automationId: args.target })
         store.register(bot.id, bot.name, args.target, sessionId, Date.now())
         print('固定会话自动化已登记。')
       } else if (command === 'sub') {
@@ -235,6 +237,7 @@ export async function executeOperation(args, { root, signal, print = console.log
   }
   if (!['read', 'context'].includes(command)) throw new InputError('未知的本机操作。')
   const lark = larkClient(config, signal)
-  const messages = command === 'read' ? await lark.readMessages(args.ids) : await lark.readContext(args.target)
+  const source = createLarkSource({ lark })
+  const messages = command === 'read' ? await source.read(args.ids) : await source.context(args.target)
   print(JSON.stringify(messages, null, 2))
 }

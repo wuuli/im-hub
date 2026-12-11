@@ -29,6 +29,16 @@ function readConfigFile(path, label, optional = false) {
 }
 
 export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
+  if (config.sources !== undefined) {
+    const source = Array.isArray(config.sources) && config.sources.length === 1 && config.sources[0]
+    if (!source || source.id !== 'feishu' || source.type !== 'lark-cli' ||
+        Object.keys(source).some((key) => !['id', 'type', 'profile'].includes(key)) ||
+        (source.profile !== undefined && typeof source.profile !== 'string') ||
+        (source.profile !== undefined && config.larkProfile !== undefined && source.profile !== config.larkProfile)) {
+      throw new InputError('sources 只支持一个与现有配置一致的 feishu / lark-cli 来源。')
+    }
+    config = { ...config, larkProfile: source.profile ?? config.larkProfile }
+  }
   const intervalSeconds = config.intervalSeconds ?? 60
   if (!Number.isInteger(intervalSeconds) || intervalSeconds < 5 || intervalSeconds > 3600) {
     throw new InputError('intervalSeconds 必须是 5 至 3600 之间的整数。')
@@ -69,8 +79,8 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   const channel = update.channel ?? 'latest'
   const registry = update.registry
   if (typeof update !== 'object' || Array.isArray(update) ||
-      (update.enabled !== undefined && typeof update.enabled !== 'boolean') || !['latest', 'beta'].includes(channel)) {
-    throw new InputError('update 需要有效的 enabled 和 latest / beta 通道。')
+      (update.enabled !== undefined && typeof update.enabled !== 'boolean') || !['latest', 'beta', 'next'].includes(channel)) {
+    throw new InputError('update 需要有效的 enabled 和 latest / beta / next 通道。')
   }
   if (registry !== undefined && !(typeof registry === 'string' && isAbsolute(registry))) {
     const url = typeof registry === 'string' && URL.parse(registry)

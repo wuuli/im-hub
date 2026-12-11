@@ -1,6 +1,6 @@
 {
   "name": "@wuuli/im-hub",
-  "version": "0.1.1-beta.0",
+  "version": "0.1.2-alpha.1",
   "description": "IM Hub: local read-only Feishu message hub with CLI, daemon and stdio MCP",
   "repository": {
     "type": "git",
@@ -21,7 +21,7 @@
     "im-hub-daemon": "daemon.mjs"
   },
   "files": [
-    "*.mjs", "!*.test.mjs", "config.example.json", "prompts/", "scripts/", "AGENTS.md"
+    "*.mjs", "!*.test.mjs", "config.example.json", "sources/", "wakers/", "prompts/", "scripts/", "AGENTS.md"
   ],
   "engines": {
     "node": ">=22.13.0 <23"

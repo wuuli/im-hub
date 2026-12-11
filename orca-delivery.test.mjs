@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { createChecker } from './bridge.mjs'
-import { checkOrcaTarget, createOrcaDelivery } from './orca-delivery.mjs'
+import { checkOrcaTarget, createOrcaDelivery, orcaSendWaker } from './orca-delivery.mjs'
 import { configureRoutes } from './routes.mjs'
 import { openState } from './state.mjs'
 
@@ -133,11 +133,11 @@ test('an Orca timeout preserves the exact batch for replay across restart and re
       message_id: id, create_time: started + index - 1
     }))
     const readMessages = async (ids) => ids.map((id) => ({ message_id: id, content: 'Fixture' }))
-    const { post, replay } = createOrcaDelivery({
+    const waker = orcaSendWaker({
       entry: fake.entry, target, readMessages, signal, timeout: 4000, invoke: fake.invoke('timeout')
     })
     const [config] = configureRoutes({ routes: [{ name: 'default', orcaBot: target.bot, includeOwnWatchedMessages: true }] })
-    const route = { ...config, post, replayOrca: replay }
+    const route = { ...config, waker }
     const checkerFor = (store) => createChecker({
       state: store, signal, now: () => time, log() {}, watchChats: [chat], routes: [route],
       postTimeoutMs: 4000, batch: { quietMs: 0, maxWaitMs: 0, maxMessages: 10 },
@@ -175,4 +175,27 @@ test('an Orca timeout preserves the exact batch for replay across restart and re
         { status: 'accepted', requestId, orcaSessionId: chatId, delivery: 'admitted_queued' })
     }
   } finally { state.close() }
+})
+
+test('a complete read-only Home reply survives a slow Orca process exit', async () => {
+  const reply = JSON.stringify({ ok: true, result: { chats: [{ id: chatId, home: true }] } })
+  const delayed = async () => { throw Object.assign(new Error('private arguments'), {
+    killed: true, signal: 'SIGTERM', code: null, stdout: reply }) }
+  assert.equal(await checkOrcaTarget('fixture', target, signal, delayed), undefined)
+  const partial = async () => { throw Object.assign(new Error('private arguments'), {
+    killed: true, signal: 'SIGTERM', code: null, stdout: reply.slice(0, -1) }) }
+  const diagnostic = await checkOrcaTarget('fixture', target, signal, partial)
+  assert.match(diagnostic, /10000.*超时|超时.*10000/)
+  assert.doesNotMatch(diagnostic, /private arguments/)
+})
+
+test('Orca lookup diagnostics distinguish executable and runtime errors without echoing command data', async () => {
+  const refused = async () => { throw Object.assign(new Error('private command'), {
+    code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'runtime_unavailable', message: 'private detail' } }) }) }
+  const missing = async () => { throw Object.assign(new Error('private path'), { code: 'ENOENT' }) }
+  for (const [invoke, reason] of [[refused, /runtime_unavailable/], [missing, /ENOENT/]]) {
+    const diagnostic = await checkOrcaTarget('fixture', target, signal, invoke)
+    assert.match(diagnostic, reason)
+    assert.doesNotMatch(diagnostic, /private/)
+  }
 })
