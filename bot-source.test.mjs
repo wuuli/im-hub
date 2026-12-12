@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -205,6 +205,7 @@ test('only the daemon starts the fixture listener and stores allowed metadata in
   }))
   writeFileSync(entry, `
     import assert from 'node:assert/strict'
+    import { writeFileSync } from 'node:fs'
     const args = process.argv.slice(2)
     assert.deepEqual(args.slice(0, 2), ['--profile', 'fixture'])
     assert.equal(args[args.indexOf('--as') + 1], 'bot')
@@ -214,6 +215,7 @@ test('only the daemon starts the fixture listener and stores allowed metadata in
       console.error('[event] ready event_key=im.message.receive_v1')
       console.log(JSON.stringify(${JSON.stringify(direct)}))
       console.log(JSON.stringify(${JSON.stringify(mention)}))
+      writeFileSync(import.meta.filename + '.sent', '1')
       process.stdin.resume()
     }
   `)
@@ -228,6 +230,7 @@ test('only the daemon starts the fixture listener and stores allowed metadata in
     const deadline = Date.now() + 10_000
     while (Date.now() < deadline && child.exitCode === null) {
       await sleep(100)
+      if (!existsSync(entry + '.sent')) continue
       const state = openState(directory)
       try {
         if (state?.has(mention.message_id)) {
