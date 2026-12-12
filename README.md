@@ -130,6 +130,58 @@ Bot 会安装和配置小桥。点完 **Copy URL**，回复「已复制」即可
 
 `im-hub doctor` 用只读命令检查 CLI 和目标。需要主动验收时，运行 `im-hub test-delivery --route <名称>`，向该 Orca 会话发送一条「投递测试，忽略即可」，并输出回执。
 
+## 接收发给飞书机器人的消息
+
+每个实例选一个来源。默认的 `lark-cli` 继续用用户身份搜索。选择 `lark-bot` 后，实例按指定 profile 以机器人身份收取 `im.message.receive_v1`，按 `message_id` 去重，沿用本地队列、路由、批次和回执核实。Orca 直投在投递时用同一机器人身份读取正文。事件流只提取元数据，不把事件正文或 CLI 原始诊断写入日志。
+
+### 准备独立实例
+
+1. 请应用管理员确认机器人已订阅长连接消息事件，能接收群内点名和私聊，能按编号读取消息。用 `node <JS入口> event schema im.message.receive_v1 --json` 核对本机 CLI 支持 `bot` 身份、顶层 `message_id` 和 `mentions[].id`。本功能按 lark-cli 1.0.100 的输出格式验证。
+2. 在单独的 PowerShell 窗口设置独立目录和任务名。不同机器人应分别配置，保留各自的状态库。计划任务使用安装时指定的目录，手动执行诊断时也要带上这两个环境变量。
+
+```powershell
+$env:IM_HUB_HOME = Join-Path $env:LOCALAPPDATA 'im-hub-example-bot'
+$env:FEISHU_BRIDGE_TASK = 'ImHubExampleBot'
+New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
+```
+
+3. 将以下配置写入该目录的 `config.local.json`，替换示例 profile、测试群编号和 Orca 目标。示例只接收测试群内点名，直投到目标 bot 的 Home。可以用 `orcaChat` 固定会话。
+
+```json
+{
+  "sources": [{
+    "id": "feishu",
+    "type": "lark-bot",
+    "profile": "example-bot",
+    "allowedChats": ["oc_example"],
+    "includeDirect": false
+  }],
+  "routes": [{
+    "name": "bot-inbox",
+    "types": ["bot_mentioned", "bot_direct_message"],
+    "orcaBot": "bot:example"
+  }],
+  "batchQuietSeconds": 0
+}
+```
+
+群消息仅在 `mentions[].id` 包含当前机器人编号时产生 `bot_mentioned`。省略 `allowedChats` 允许所有群，空数组拒绝所有群。私聊由 `includeDirect` 独立控制，默认为 `true`，产生 `bot_direct_message`。只接收用户消息，排除机器人自身。正式接收所有点名和私聊时，去掉这两个筛选字段。路由的 `chats` 会进一步过滤所有会话，包括私聊。此来源不继承环境变量里的默认 Webhook，不做用户搜索、整群轮询或订阅取件。
+
+### 交接长连接
+
+**先停旧接收端，再启动新实例。** 同一应用的独立长连接可能分流事件，群白名单只能在事件到达后过滤。本机多个 CLI 消费进程可以共享事件总线，数据目录锁只保护一个 IM Hub 实例。`doctor` 和 `status` 不会启动消费，`--once` 不适用于机器人来源。
+
+1. 让原接收端负责人确认应用已断开且不会自动重连。确认后从包目录运行以下命令。安装会立即启动任务。非 Windows 环境可在独立目录环境变量生效后运行 `node cli.mjs run`。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1 -TaskName $env:FEISHU_BRIDGE_TASK -DataDirectory $env:IM_HUB_HOME
+node cli.mjs doctor --json
+```
+
+2. 检查 `bot_connection`。`ready` 表示本地消费进程发出了就绪标记。`connecting` 表示正在启动，`retrying` 表示等待重连，`stale` 表示超过 45 秒没有心跳，`stopped` 表示进程已停止，`missing` 表示当前 profile 暂无记录。CLI 负责底层连接，消费进程退出或 30 秒内未就绪时，IM Hub 从 1 秒开始退避重试，最长间隔 30 秒。断线期间的消息可能无法补齐。
+3. 请测试人员在允许的群内分别发送点名和普通消息，核对 Orca 只收到一次点名且带正文。用 `node cli.mjs status <消息编号> --route bot-inbox` 核实 Accepted 回执。允许私聊后再核对私聊。就绪标记无法证明飞书上游和投递全程可用。
+4. 结束测试或回退时，在同一窗口和包目录执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1 -TaskName $env:FEISHU_BRIDGE_TASK`。用 `node <JS入口> --profile example-bot event status --current --json` 确认该应用的本地总线已退出。若仍有连接，请负责人核对其他消费者并确认释放后再恢复原接收端。
+
 ## 监听群聊
 
 在 `config.local.json` 里添加 `"watchChats": ["oc_..."]`，填入当前用户身份能读取的群聊编号。重启小桥后，`im-hub status` 会显示配置中的群数。每个群第一次只记下起始游标，后续查询向前重叠约一分钟，按消息编号去重。

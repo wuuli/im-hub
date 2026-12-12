@@ -1,4 +1,5 @@
 import { createLarkSource } from './sources/lark-cli/index.mjs'
+import { connectionCheck } from './sources/lark-bot/index.mjs'
 import { inboxWaker } from './wakers/orca-inbox/index.mjs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
@@ -10,7 +11,7 @@ import { createLark, findLarkEntry, LarkError } from './lark.mjs'
 import { recentUnexpectedErrors } from './log.mjs'
 import { findOrcaEntry } from './orca-history.mjs'
 import { createOrcaDelivery } from './orca-delivery.mjs'
-import { EVENT_TYPES } from './routes.mjs'
+import { BOT_EVENT_TYPES, USER_EVENT_TYPES } from './routes.mjs'
 import { describeSubscription, resolveSubscription } from './subscription-cli.mjs'
 import { createSubscriptionOrca, subscriptionProblem } from './subscription-orca.mjs'
 import { openState } from './state.mjs'
@@ -56,21 +57,25 @@ export function backgroundStatus() {
 }
 
 async function status(state, config, signal, print, larkClient) {
-  const lastRoundAt = state?.get('lastRoundAt')
-  print(`后台任务 ${backgroundStatus().state}，最后一轮 ${lastRoundAt ?? '尚无记录'}`)
-  const cursor = state?.get('cursor')
-  print(`游标 ${cursor == null ? '未设置' : isoTime(cursor)}`)
   const now = Date.now()
-  const topics = (state?.get('trackedTopics') ?? []).filter(({ expiresAt }) => expiresAt > now)
-  print(`监听群聊 ${config.watchChats.length} 个`)
-  print(`跟踪话题 ${topics.length} 个`)
-  print(`最近 chat_update ${state?.get('lastChatUpdate') ?? '尚无记录'}`)
-  print(`最近 thread_update ${state?.get('lastThreadUpdate') ?? '尚无记录'}`)
-  const subscriptions = state?.subscriptions.list(now) ?? []
-  print(`bot 订阅 ${subscriptions.length} 条`)
-  for (const row of subscriptions) print(`  ${describeSubscription(row)}`)
-  for (const { bot, problem } of state?.subscriptions.problems() ?? []) {
-    print(`  ${bot} ${subscriptionProblem(problem)}`)
+  if (config.botSource) {
+    print(`后台任务 ${backgroundStatus().state}，机器人消息连接 ${connectionCheck(state?.get('botConnection'), config.profile, now).next}`)
+  } else {
+    const lastRoundAt = state?.get('lastRoundAt')
+    print(`后台任务 ${backgroundStatus().state}，最后一轮 ${lastRoundAt ?? '尚无记录'}`)
+    const cursor = state?.get('cursor')
+    print(`游标 ${cursor == null ? '未设置' : isoTime(cursor)}`)
+    const topics = (state?.get('trackedTopics') ?? []).filter(({ expiresAt }) => expiresAt > now)
+    print(`监听群聊 ${config.watchChats.length} 个`)
+    print(`跟踪话题 ${topics.length} 个`)
+    print(`最近 chat_update ${state?.get('lastChatUpdate') ?? '尚无记录'}`)
+    print(`最近 thread_update ${state?.get('lastThreadUpdate') ?? '尚无记录'}`)
+    const subscriptions = state?.subscriptions.list(now) ?? []
+    print(`bot 订阅 ${subscriptions.length} 条`)
+    for (const row of subscriptions) print(`  ${describeSubscription(row)}`)
+    for (const { bot, problem } of state?.subscriptions.problems() ?? []) {
+      print(`  ${bot} ${subscriptionProblem(problem)}`)
+    }
   }
   for (const row of state?.resolutionCounts() ?? []) {
     print(`路由 ${row.route}，${row.outcome === 'closed' ? '人工结案' : '已核实送达'} ${row.count} 条。`)
@@ -79,7 +84,7 @@ async function status(state, config, signal, print, larkClient) {
   for (const { name, types, chats, error, automationId, orca } of config.routes) {
     const counts = state?.counts(name) ?? {}
     const summary = Object.entries(countLabels).map(([key, label]) => `${label} ${counts[key] ?? 0} 条`)
-    const typeLabel = types === null ? '无效' : (types ?? EVENT_TYPES).join(', ') || '无'
+    const typeLabel = types === null ? '无效' : (types ?? (config.botSource ? BOT_EVENT_TYPES : USER_EVENT_TYPES)).join(', ') || '无'
     const chatLabel = chats === null ? '无效' : chats === undefined ? '不限（0 个筛选群）' : `${chats.length} 个`
     const lastDelivery = state?.get(`lastDelivery:${name}`) ?? '尚无记录'
     print(`路由 ${name} ${error ? '无效' : '已配置'}，类型 ${typeLabel}，群 ${chatLabel}，最近送达 ${lastDelivery}，${summary.join('，')}`)
@@ -89,6 +94,7 @@ async function status(state, config, signal, print, larkClient) {
     }
   }
   validateRoutes(config.routes)
+  if (config.botSource) return
   const last = state?.get('login')
   if (last) print(`上次检查 ${last.at} ${loginLabels[last.status]}${last.reason ? `。${last.reason}` : ''}`)
   try {
@@ -106,7 +112,7 @@ async function status(state, config, signal, print, larkClient) {
 }
 
 export async function executeOperation(args, { root, signal, print = console.log,
-  larkClient = (config, signal) => createLark({ entry: findLarkEntry(config.entry), profile: config.profile, signal }),
+  larkClient = (config, signal) => createLark({ entry: findLarkEntry(config.entry), profile: config.profile, signal, bot: Boolean(config.botSource) }),
   orcaClient = (config, signal) => createSubscriptionOrca({ entry: findOrcaEntry(config.orcaEntry), signal }) }) {
   const { command } = args
   const stateDirectory = join(root, '.bridge')
@@ -136,6 +142,7 @@ export async function executeOperation(args, { root, signal, print = console.log
       try { return read(state) } finally { state?.close() }
     }
     const result = await doctor({ root, signal, backgroundStatus,
+      readBotConnection: () => readState((state) => state?.get('botConnection')),
       readLastRound: () => readState((state) => state?.get('lastRoundAt')),
       readVerification: (route, now) => readState((state) => state?.verificationCounts(route, now)),
       readSubscriptions: (now) => readState((state) => ({
@@ -154,6 +161,7 @@ export async function executeOperation(args, { root, signal, print = console.log
   }
   if (command === 'find-chat') {
     const config = configure(readLocalConfig(root) ?? {})
+    if (config.botSource) throw new InputError('机器人来源不支持用户群搜索。')
     const lark = larkClient(config, signal)
     const { candidates, hasMore } = await createLarkSource({ lark }).resolve(args.query)
     for (const { id, name, members } of candidates) {
@@ -166,6 +174,7 @@ export async function executeOperation(args, { root, signal, print = console.log
   }
   if (['wake', 'sub', 'unsub', 'subs', 'inbox'].includes(command)) {
     const config = configure(readLocalConfig(root) ?? {})
+    if (config.botSource) throw new InputError('机器人来源不支持轮询订阅。')
     const orca = orcaClient(config, signal)
     const bot = await orca.identify(args.bot)
     const state = openState(stateDirectory, command !== 'subs', false)

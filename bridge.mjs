@@ -390,7 +390,8 @@ export function createChecker({
     }
   }
 
-  return { start, poll, flush, nextDeliveryAt, verify, replayHeld, close: source.close }
+  return { start, poll, flush, nextDeliveryAt, verify, replayHeld, close: source.close,
+    listen: source.listen && (() => source.listen(admit)) }
 }
 
 export function legacyReplayInfo(rows) {
