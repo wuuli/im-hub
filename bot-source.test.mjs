@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { createChecker } from './bridge.mjs'
 import { configure } from './config.mjs'
 import { doctor } from './doctor.mjs'
-import { createLark } from './lark.mjs'
+import { createLark, LarkError } from './lark.mjs'
 import { botMessage, createBotSource } from './sources/lark-bot/index.mjs'
 import { openState } from './state.mjs'
 import { orcaSendWaker } from './wakers/orca-send/index.mjs'
@@ -246,4 +246,121 @@ test('only the daemon starts the fixture listener and stores allowed metadata in
     child.kill()
     await closed
   }
+})
+
+test('the receipt reaction is off by default, defaults to OnIt and accepts an emoji type', () => {
+  const source = (fields) => configure({ sources: [{ ...config, ...fields }], routes: [route] }).botSource.ackReaction
+  assert.equal(source({}), undefined)
+  assert.equal(source({ ackReaction: false }), undefined)
+  assert.equal(source({ ackReaction: true }), 'OnIt')
+  assert.equal(source({ ackReaction: 'Typing' }), 'Typing')
+  for (const ackReaction of [1, '', 'On It', 'x'.repeat(65), {}]) {
+    assert.throws(() => configure({ sources: [{ ...config, ackReaction }] }), /ackReaction/)
+  }
+})
+
+test('the reaction is added as the bot and only confirmed when Feishu echoes the emoji', async () => {
+  const signal = new AbortController().signal
+  const calls = []
+  let reply = { ok: true, identity: 'bot', data: { emoji_type: 'OnIt' } }
+  const lark = createLark({ entry: 'fixture', profile: config.profile, signal, bot: true, invoke: async (file, args) => {
+    calls.push(args)
+    return { code: 0, stdout: JSON.stringify(reply) }
+  } })
+  await lark.addReaction(mention.message_id, 'OnIt', signal)
+  const args = calls[0]
+  assert.deepEqual(args.slice(0, 5), ['--profile', config.profile, 'im', 'reactions', 'create'])
+  assert.equal(args[args.indexOf('--as') + 1], 'bot')
+  assert.deepEqual(JSON.parse(args[args.indexOf('--params') + 1]), { message_id: mention.message_id })
+  assert.deepEqual(JSON.parse(args[args.indexOf('--data') + 1]), { reaction_type: { emoji_type: 'OnIt' } })
+  for (const bad of [{ ...reply, identity: 'user' }, { ...reply, data: { emoji_type: 'SMILE' } }, { ok: true, identity: 'bot' }]) {
+    reply = bad
+    await assert.rejects(lark.addReaction(mention.message_id, 'OnIt', signal), { kind: 'invalid' })
+  }
+  await assert.rejects(lark.addReaction('bad', 'OnIt', signal), { kind: 'invalid' })
+  assert.equal(calls.length, 4)
+})
+
+const topicReply = { ...mention, message_id: 'om_fakeTopicReply', mentions: [] }
+const ackRoute = { ...route, types: ['bot_mentioned', 'bot_direct_message', 'bot_topic_reply'] }
+
+// Streams fixture events through a source and a real store until `last` is queued and reactions settle.
+async function streamOnce(root, name, events, last, { fields, state, react }) {
+  const entry = join(root, `${name}.mjs`)
+  writeFileSync(entry, `
+    console.error('[event] ready event_key=im.message.receive_v1')
+    for (const event of ${JSON.stringify(events)}) console.log(JSON.stringify(event))
+    process.stdin.resume()
+  `)
+  const options = configure({ sources: [{ ...config, followTopics: true, ...fields }], routes: [ackRoute] })
+  const controller = new AbortController()
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
+  const logs = []
+  const pending = []
+  const lark = { botIdentity: async () => auth, addReaction: (...args) => {
+    const call = react(...args)
+    pending.push(call)
+    return call
+  } }
+  const source = createBotSource({ entry, config: options.botSource, lark, state, signal, log: (line) => logs.push(line),
+    pause: async () => assert.fail('the fixture stream should stay open') })
+  await source.init()
+  const checker = createChecker({ state, source, routes: options.routes, signal, log: (line) => logs.push(line) })
+  checker.start()
+  const monitor = setInterval(async () => {
+    if (!state.has(last)) return
+    clearInterval(monitor)
+    await Promise.allSettled(pending)
+    await sleep(0)
+    controller.abort()
+  }, 10)
+  try { await checker.listen() } finally { clearInterval(monitor) }
+  assert.ok(state.has(last), 'fixture stream did not queue the last message')
+  return logs
+}
+
+test('mentions and DMs get one reaction after admission, topic replies and duplicates get none', async (context) => {
+  const root = fixture(context)
+  const state = openState(root, true)
+  try {
+    const reactions = []
+    const react = async (id, emoji) => { reactions.push([id, emoji]) }
+    await streamOnce(root, 'first', [mention, { ...mention, event_id: 'redelivered' }, direct, topicReply], topicReply.message_id,
+      { fields: { ackReaction: true }, state, react })
+    assert.deepEqual(reactions, [[mention.message_id, 'OnIt'], [direct.message_id, 'OnIt']])
+    assert.equal(state.counts(route.name).queued, 3)
+
+    const later = { ...direct, message_id: 'om_fakeLater' }
+    await streamOnce(root, 'restart', [mention, direct, later], later.message_id,
+      { fields: { ackReaction: 'Typing' }, state, react })
+    assert.deepEqual(reactions.slice(2), [[later.message_id, 'Typing']])
+  } finally { state.close() }
+})
+
+test('a failed reaction logs one line without content and still queues the message', async (context) => {
+  const root = fixture(context)
+  const state = openState(root, true)
+  try {
+    let attempts = 0
+    const react = async () => {
+      attempts += 1
+      throw new LarkError('private upstream detail', 'permissions')
+    }
+    const logs = await streamOnce(root, 'failure', [mention], mention.message_id, { fields: { ackReaction: true }, state, react })
+    assert.equal(attempts, 1)
+    assert.equal(state.counts(route.name).queued, 1)
+    const failures = logs.filter((line) => line.includes('收到表情'))
+    assert.deepEqual(failures, [`未能给 bot_mentioned ${mention.message_id} 添加收到表情（机器人缺少表情权限），不影响投递。`])
+    assert.doesNotMatch(logs.join('\n'), /private/)
+  } finally { state.close() }
+})
+
+test('without ackReaction the source never writes to Feishu', async (context) => {
+  const root = fixture(context)
+  const state = openState(root, true)
+  try {
+    await streamOnce(root, 'disabled', [mention, direct], direct.message_id,
+      { fields: {}, state, react: async () => assert.fail('reaction added while disabled') })
+    assert.equal(state.counts(route.name).queued, 2)
+  } finally { state.close() }
 })

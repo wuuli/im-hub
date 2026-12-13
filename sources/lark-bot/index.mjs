@@ -8,6 +8,8 @@ const eventKey = 'im.message.receive_v1'
 const fields = '{type,message_id,chat_id,chat_type,create_time,sender_id,sender_type,thread_id,root_id,mentions:[(.mentions // [])[] | {id}]}'
 export const heartbeatMs = 15_000
 export const REPLY_CHECK_MS = 2 * 60_000
+// Topic follow-ups that do not mention the bot get no reaction.
+const ACK_KINDS = new Set(['bot_mentioned', 'bot_direct_message'])
 
 function groupMessage(input, auth, allowedChats) {
   return input?.type === eventKey && input.sender_id !== auth.ownerId && input.sender_type === 'user' &&
@@ -167,13 +169,27 @@ export function createBotSource({ entry, config, lark, state, signal, log, spawn
     state.followTopics(topics, now())
     admit([message])
   }
+  // Tells the sender the bot has the message. Admission records it as seen first, so a restart or a
+  // redelivered event never adds a second reaction. A failure is logged once and does not affect delivery.
+  function acknowledge(message) {
+    if (!ACK_KINDS.has(message.kind)) return
+    lark.addReaction(message.id, config.ackReaction, signal).catch((error) => {
+      if (signal.aborted) return
+      const reason = !(error instanceof LarkError) ? '内部错误' : error.outcome === 'permissions' ? '机器人缺少表情权限' :
+        error.outcome === 'auth' ? '机器人身份认证失败' : error.message.replace(/。$/, '')
+      log(`未能给 ${message.kind} ${message.id} 添加收到表情（${reason}），不影响投递。`)
+    })
+  }
   function receive(input, admit) {
     const message = botMessage(input, auth, config)
     if (message) {
       if (config.followTopics && message.kind === 'bot_mentioned') {
         state.followTopics([...replyTopics(input), input.message_id], now())
       }
-      return admit([message])
+      // admit returns only the messages it queued for the first time.
+      const admitted = admit([message])
+      if (config.ackReaction) for (const fresh of admitted) acknowledge(fresh)
+      return
     }
     const reply = config.followTopics && topicReply(input, auth, config)
     if (reply) {

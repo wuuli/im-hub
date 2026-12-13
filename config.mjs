@@ -9,6 +9,8 @@ import { isAbsolute } from 'node:path'
 export class InputError extends Error {}
 export const DEFAULT_BATCH = { quietMs: 75_000, maxWaitMs: 90_000, maxMessages: 10 }
 export const DEFAULT_POST_TIMEOUT_MS = 20_000
+// Feishu's "On it" reaction: the bot has the message and is working on it.
+export const DEFAULT_ACK_REACTION = 'OnIt'
 
 export function readLocalConfig(root) {
   return readConfigFile(join(root, 'config.local.json'), 'config.local.json', true)
@@ -33,7 +35,7 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   if (config.sources !== undefined) {
     const source = Array.isArray(config.sources) && config.sources.length === 1 && config.sources[0]
     const bot = source?.type === 'lark-bot'
-    const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect', 'followTopics'] : ['id', 'type', 'profile']
+    const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect', 'followTopics', 'ackReaction'] : ['id', 'type', 'profile']
     if (!source || source.id !== 'feishu' || (!bot && source.type !== 'lark-cli') ||
         Object.keys(source).some((key) => !keys.includes(key)) ||
         (source.profile !== undefined && typeof source.profile !== 'string') ||
@@ -53,8 +55,13 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
       if (source.followTopics !== undefined && typeof source.followTopics !== 'boolean') {
         throw new InputError('followTopics 必须是布尔值。')
       }
+      const reaction = source.ackReaction
+      if (reaction !== undefined && typeof reaction !== 'boolean' &&
+          !(typeof reaction === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(reaction))) {
+        throw new InputError('ackReaction 必须是布尔值或飞书表情类型（emoji_type）。')
+      }
       if (config.watchChats?.length) throw new InputError('lark-bot 不支持 watchChats，请用 allowedChats 限定群聊。')
-      botSource = source
+      botSource = { ...source, ackReaction: reaction === true ? DEFAULT_ACK_REACTION : reaction || undefined }
       override = undefined
     }
     config = { ...config, larkProfile: source.profile ?? config.larkProfile }

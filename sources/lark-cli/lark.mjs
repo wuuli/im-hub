@@ -283,6 +283,18 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       })
       return readItems(reply, identity)
     },
+    // The only write the hub makes to Feishu: an emoji reaction on a message the bot received.
+    async addReaction(messageId, emojiType, requestSignal) {
+      if (!isMessageId(messageId)) throw new LarkError('飞书消息编号无效。', 'invalid')
+      const reply = await command('message.react', [
+        'im', 'reactions', 'create', '--as', identity, '--params', JSON.stringify({ message_id: messageId }),
+        '--data', JSON.stringify({ reaction_type: { emoji_type: emojiType } }),
+        '--jq', '{ok, identity, data: {emoji_type: .data.reaction_type.emoji_type}}'
+      ], requestSignal)
+      if (reply.ok !== true || reply.identity !== identity || reply.data?.emoji_type !== emojiType) {
+        throw new LarkError('飞书未确认表情已添加。', 'invalid')
+      }
+    },
     async readDeliveryMessages(ids, requestSignal) {
       const reply = await command('message.delivery_read', [
         'im', '+messages-mget', '--as', identity, '--no-reactions', '--message-ids', ids.join(','),

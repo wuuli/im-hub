@@ -314,6 +314,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
       `)
       return transaction(db, () => {
         const unmatched = []
+        const admitted = []
         const at = queuedAt ?? Date.now()
         const active = subscriptions.list(at)
         for (const input of events) {
@@ -334,11 +335,12 @@ export function openState(directory, writable = false, acquireLock = writable) {
           if (routes.length === 0) unmatched.push(event)
           const storedId = ledgerId(message)
           for (const route of routes) insert.run(storedId, route, JSON.stringify(event), updateKey ?? null, queuedAt, message.sender.id)
+          if (routes.length) admitted.push(message)
         }
         if (time !== undefined) set('cursor', time)
         for (const [key, value] of checkpoints) set(key, value)
         if (subscriptionCheckpoints.length) subscriptions.advance(subscriptionCheckpoints)
-        return unmatched
+        return { unmatched, admitted }
       })
     },
     settleInterrupted() {
