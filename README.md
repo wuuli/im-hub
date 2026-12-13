@@ -70,7 +70,7 @@ Bot 会安装和配置小桥。点完 **Copy URL**，回复「已复制」即可
 
 群聊或群话题消息只有在提及列表包含 当前用户的 open ID 时才会投递，本人发的消息也按此规则处理。只提及 `@所有人` 的消息、当前用户发出的私聊、机器人消息和已删除消息都会跳过。
 
-小桥对飞书仅做只读搜索，不发送消息、评论或表情，也不改飞书登录、应用权限。程序可以手动运行，也可以随 Windows 用户登录在后台启动。小桥不开监听端口。文档评论在第二期处理。
+小桥对飞书仅做只读搜索，不发送消息、评论或表情，也不改飞书登录、应用权限。唯一例外是机器人来源上默认关闭的[收到表情](#收到时加表情)。程序可以手动运行，也可以随 Windows 用户登录在后台启动。小桥不开监听端口。文档评论在第二期处理。
 
 ## 配置
 
@@ -188,6 +188,16 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 - 跟帖以 `bot_topic_reply` 类型投递。开启按会话分 chat 时，跟帖进该话题已有的 chat。正文在「时间」下多一行 `话题跟帖 thread_id <omt_…>`，没有 thread_id 时为 `话题跟帖 root_id <om_…>`。
 - 话题 30 天没有新消息后不再跟进。读历史失败时跳过这条跟帖，并在日志里记一行，不含消息内容。
 - 需要应用已开通「获取群组中所有消息」权限（`im:message.group_msg`），机器人才能收到没有 @ 它的群消息，也才能读取话题历史。
+
+### 收到时加表情
+
+在 lark-bot 来源上设置 `"ackReaction": true` 后，小桥收到 `bot_mentioned` 或 `bot_direct_message` 时，以机器人身份在这条原消息上加一个表情，告诉发送方「收到了，在处理」。默认关闭。
+
+- 默认表情是 `OnIt`。要换成别的，把值写成飞书表情类型，例如 `"ackReaction": "Typing"`。可用类型见飞书开放平台的[表情文案说明](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message-reaction/emojis-introduce)。
+- 消息通过去重、进入投递队列后立即加，不等投递到 Orca。话题里没有 @ 机器人的跟帖（`bot_topic_reply`）不加，没有匹配路由的消息也不加。
+- 同一条消息只加一次。去重记录写入状态库后才加表情，重启或事件重放都不会再加。
+- 加表情失败时只在日志里记一行，含类型和消息编号，不含消息内容。不重试，也不影响投递。
+- 调用 `lark-cli im reactions create --as bot`，需要应用为机器人身份开通 `im:message.reactions:write_only` 或 `im:message` 之一。
 
 ### 接收云文档评论
 

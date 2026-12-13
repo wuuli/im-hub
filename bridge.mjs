@@ -68,9 +68,11 @@ export function createChecker({
   if (enabled && !state) throw new StateError('投递需要可写状态。')
   const matchingRoutes = (event) => routes.filter((route) => matchesRoute(route, event))
   const matchNames = (event) => matchingRoutes(event).map(({ name }) => name)
+  // Returns the messages this call queued for the first time.
   function admit(events, time, checkpoints = [], subscriptionCheckpoints = []) {
-    const unmatched = state.admit(events, time, checkpoints, matchNames, now(), subscriptionCheckpoints)
+    const { unmatched, admitted } = state.admit(events, time, checkpoints, matchNames, now(), subscriptionCheckpoints)
     for (const { type, message_id } of unmatched) log(`${type} ${message_id} 没有匹配的路由。`)
+    return admitted
   }
   const previewSeen = new Map()
   const source = suppliedSource ?? createLarkSource({ lark, state: enabled ? state : { get: state?.get,
