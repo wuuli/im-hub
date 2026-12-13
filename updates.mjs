@@ -88,7 +88,21 @@ function npmEntry() {
   return file
 }
 
-export async function checkForUpdate({ root, settings, gate, signal, now = Date.now }) {
+function failureDetail(error) {
+  const npmLines = String(error?.stderr ?? '').split(/\r?\n/)
+    .filter((line) => /^npm (error|ERR!)/.test(line) && !/complete log of this run|A complete log/i.test(line))
+    .map((line) => line.replace(/^npm (error|ERR!)\s*(\d{3}\b\s*)?/, '').trim())
+    .filter((line) => line && !/^(Note that you can also install|tarball, folder, http url|Log files were not written)/.test(line))
+  const text = npmLines.length ? npmLines.slice(0, 6).join(' | ')
+    : error?.killed ? `npm 超时或被终止（${error.signal ?? '未知信号'}）` : error?.message || '未知原因'
+  return text
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '[已隐藏]')
+    .replace(/\bBearer\s+[\w.~+/=-]+/gi, 'Bearer [已隐藏]')
+    .replace(/((?:_auth\w*|token|password)["']?\s*[:=]\s*["']?)[^\s"',;}\]]+/gi, '$1[已隐藏]')
+    .slice(0, 800)
+}
+
+export async function checkForUpdate({ root, settings, gate, signal, now = Date.now, log = () => {} }) {
   if (!settings.enabled) return false
   const { channel, registry } = settings
   const previous = updateRecord(root)
@@ -102,8 +116,10 @@ export async function checkForUpdate({ root, settings, gate, signal, now = Date.
     delete env.ORCA_WEBHOOK_URL
     const options = { env, signal, windowsHide: true, timeout: 60_000, maxBuffer: 1024 * 1024 }
     const local = registry && isAbsolute(registry)
+    // A release is checked minutes after publishing, while npm may still hold the package metadata it cached
+    // before the release; revalidate it instead of failing the install.
     const flags = ['--ignore-scripts', '--no-audit', '--no-fund', '--fetch-retries=0', '--logs-max=0',
-      ...(local ? ['--offline'] : registry ? ['--registry', registry] : [])]
+      ...(local ? ['--offline'] : ['--prefer-online', ...(registry ? ['--registry', registry] : [])])]
     const npm = (args) => execute(process.execPath, [npmEntry(), ...args, ...flags], { ...options, cwd: prefix })
     const stamp = () => ({ checkedAt: now(), channel })
     try {
@@ -118,7 +134,7 @@ export async function checkForUpdate({ root, settings, gate, signal, now = Date.
       } else {
         target = JSON.parse((await npm(['view', `${manifest.name}@${channel}`, 'version', '--json'])).stdout)
       }
-      if (!validVersion(target)) throw new Error()
+      if (!validVersion(target)) throw new Error('更新源没有可用的版本号')
       if (!newer(target, manifest.version)) {
         changeRecord(root, (record) => ({ ...record, ...stamp() }))
         return false
@@ -128,20 +144,22 @@ export async function checkForUpdate({ root, settings, gate, signal, now = Date.
       await npm(['install', '--prefix', prefix, '--no-save', '--package-lock=false', '--global=false', spec])
       const candidate = releaseRoot(root, slot)
       const installed = JSON.parse(readFileSync(join(candidate, 'package.json'), 'utf8'))
-      if (installed.name !== manifest.name || installed.version !== target) throw new Error()
+      if (installed.name !== manifest.name || installed.version !== target) throw new Error('安装结果与目标版本不符')
       stage = 'check'
       const { stdout } = await execute(process.execPath, [join(candidate, 'self-check.mjs')], {
         ...options, cwd: candidate, env: { ...env, IM_HUB_HOME: root }, timeout: 15_000
       })
-      if (JSON.parse(stdout).version !== target) throw new Error()
+      if (JSON.parse(stdout).version !== target) throw new Error('自检报告的版本不符')
       changeRecord(root, (record) => ({ ...stamp(), active: slot, previous: record.active ?? null,
         last: { from: manifest.version, to: target, result: 'ok' }, alarm: null }))
+      log(`更新已安装：${manifest.version} → ${target}，即将切换。`)
       return true
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted()
       const last = { result: stage === 'check' ? 'rollback' : 'failed', reason: stage, from: manifest.version,
         ...(validVersion(target) && { to: target }) }
       changeRecord(root, (record) => ({ ...record, ...stamp(), last, alarm: stage === 'check' ? last : record.alarm }))
+      log(`更新失败（${reasons[stage]}${validVersion(target) ? `，${manifest.version} → ${target}` : ''}）：${failureDetail(error)}`)
       return false
     } finally {
       if (updateRecord(root).active !== slot) rmSync(prefix, { recursive: true, force: true })
