@@ -390,7 +390,8 @@ export function createChecker({
     }
   }
 
-  return { start, poll, flush, nextDeliveryAt, verify, replayHeld, close: source.close,
+  // Bot sources own no resources to close; the daemon still closes every checker before it reloads.
+  return { start, poll, flush, nextDeliveryAt, verify, replayHeld, close: () => source.close?.(),
     listen: source.listen && (() => source.listen(admit)) }
 }
 
