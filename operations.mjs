@@ -60,6 +60,9 @@ async function status(state, config, signal, print, larkClient) {
   const now = Date.now()
   if (config.botSource) {
     print(`后台任务 ${backgroundStatus().state}，机器人消息连接 ${connectionCheck(state?.get('botConnection'), config.profile, now).next}`)
+    if (config.botSource.docComments) {
+      print(`文档评论连接 ${connectionCheck(state?.get('botCommentConnection'), config.profile, now).next}`)
+    }
   } else {
     const lastRoundAt = state?.get('lastRoundAt')
     print(`后台任务 ${backgroundStatus().state}，最后一轮 ${lastRoundAt ?? '尚无记录'}`)
@@ -142,7 +145,7 @@ export async function executeOperation(args, { root, signal, print = console.log
       try { return read(state) } finally { state?.close() }
     }
     const result = await doctor({ root, signal, backgroundStatus,
-      readBotConnection: () => readState((state) => state?.get('botConnection')),
+      readBotConnection: (key = 'botConnection') => readState((state) => state?.get(key)),
       readLastRound: () => readState((state) => state?.get('lastRoundAt')),
       readVerification: (route, now) => readState((state) => state?.verificationCounts(route, now)),
       readSubscriptions: (now) => readState((state) => ({

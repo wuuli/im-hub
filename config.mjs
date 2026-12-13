@@ -33,7 +33,8 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   if (config.sources !== undefined) {
     const source = Array.isArray(config.sources) && config.sources.length === 1 && config.sources[0]
     const bot = source?.type === 'lark-bot'
-    const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect', 'followTopics'] : ['id', 'type', 'profile']
+    const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect', 'followTopics',
+      'docComments', 'docCommentReplies'] : ['id', 'type', 'profile']
     if (!source || source.id !== 'feishu' || (!bot && source.type !== 'lark-cli') ||
         Object.keys(source).some((key) => !keys.includes(key)) ||
         (source.profile !== undefined && typeof source.profile !== 'string') ||
@@ -52,6 +53,12 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
       }
       if (source.followTopics !== undefined && typeof source.followTopics !== 'boolean') {
         throw new InputError('followTopics 必须是布尔值。')
+      }
+      for (const key of ['docComments', 'docCommentReplies']) {
+        if (source[key] !== undefined && typeof source[key] !== 'boolean') throw new InputError(`${key} 必须是布尔值。`)
+      }
+      if (source.docCommentReplies && !source.docComments) {
+        throw new InputError('docCommentReplies 需要同时打开 docComments。')
       }
       if (config.watchChats?.length) throw new InputError('lark-bot 不支持 watchChats，请用 allowedChats 限定群聊。')
       botSource = source

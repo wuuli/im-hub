@@ -189,6 +189,18 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 - 话题 30 天没有新消息后不再跟进。读历史失败时跳过这条跟帖，并在日志里记一行，不含消息内容。
 - 需要应用已开通「获取群组中所有消息」权限（`im:message.group_msg`），机器人才能收到没有 @ 它的群消息，也才能读取话题历史。
 
+### 接收云文档评论
+
+在 lark-bot 来源上设置 `"docComments": true`，并在路由的 `types` 里加入 `bot_doc_comment`。之后，云文档（docx、doc、sheet、wiki 等）里 @ 机器人的评论和回复会转给它。默认关闭。
+
+- 小桥在消息消费进程就绪后，另起一个 `event consume drive.notice.comment_add_v1 --as bot` 消费进程。两个进程共享本机同一个事件总线和长连接，不另占在线实例。每次启动这个消费进程时，lark-cli 会以机器人身份调用一次 `POST /open-apis/drive/v1/user/subscription` 注册评论通知订阅。这个订阅按应用、身份和事件类型登记，幂等，不按文档逐个调用。断线后按与消息相同的方式退避重连，每次重连同样调用一次。
+- 只转用户写的评论和回复，排除机器人自己和其他应用。按回复编号去重，重复推送不会重复投递。
+- 再设置 `"docCommentReplies": true` 并在 `types` 里加入 `bot_doc_comment_reply` 后，机器人被 @ 过的评论串里，没有 @ 它的后续回复也会转给它。飞书只把机器人参与过的评论串里的回复推给它。评论串 30 天没有新回复后不再跟进。
+- 事件只带编号。投递时小桥以机器人身份只读补齐：文档标题和链接（`drive/v1/metas/batch_query`）、被评论的原文片段和评论正文（`drive/v1/files/<token>/comments/batch_query`，找不到时翻页读取回复列表）、评论人姓名（`contact/v3/users`）。知识库节点先解析到对应文档。需要应用在事件订阅（长连接）里开通 `drive.notice.comment_add_v1` 并发布版本，权限包括 `docs:document.comment:read`、`drive:drive.metadata:readonly`、`contact:user.base:readonly`，知识库另需 `wiki:node:retrieve`。没开通事件时文档评论连接会持续重试，`doctor` 显示该连接异常，消息连接不受影响。
+- 读不到的部分照常投递，正文写「飞书未提供」，并加一行「降级说明」写明原因。机器人没有该文档的阅读权限时只有编号和链接；评论人不在应用通讯录范围内时用 open_id 代替姓名。
+- 开启按会话分 chat 时，同一条评论串（文档加评论编号）进同一个 chat，标题为「文档标题 · 文档评论」。正文包括文档标题和链接、文档 token、评论 id、回复 id、评论人姓名和 open_id、时间、被评论原文和评论正文，评论和原文按引用数据处理。
+- 路由的 `chats` 只认群聊编号，配置了 `chats` 的路由不接收文档评论。`doctor` 和 `status` 另外显示 `bot_comment_connection` 文档评论连接。
+
 ### 交接长连接
 
 **先停旧接收端，再启动新实例。** 同一应用的独立长连接可能分流事件，群白名单只能在事件到达后过滤。本机多个 CLI 消费进程可以共享事件总线，数据目录锁只保护一个 IM Hub 实例。`doctor` 和 `status` 不会启动消费，`--once` 不适用于机器人来源。

@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { chatSubject, continuationNote, conversationKey, replyKeys, titleMessageId, topicLabel } from './conversations.mjs'
 import { LarkError } from '../../lark.mjs'
+import { commentKey, commentSubject, isCommentEvent, renderComments } from './comments.mjs'
 import { isAutomationId } from '../../routes.mjs'
 
 const execute = promisify(execFile)
@@ -136,7 +137,7 @@ const CHAT_INFO_TTL_MS = 30 * 60_000
 const CHAT_INFO_RETRY_MS = 60_000
 export const ORCA_SENDER = 'im-hub'
 
-function createConversationDelivery({ entry, target, readMessages, readChat, conversations, signal, timeout, invoke,
+function createConversationDelivery({ entry, target, readMessages, readComment, readChat, conversations, signal, timeout, invoke,
   sendTimeout, newRequestId, now, log }) {
   const chatInfo = new Map()
   const queues = new Map()
@@ -230,9 +231,41 @@ function createConversationDelivery({ entry, target, readMessages, readChat, con
     }
   }
 
+  async function deliver({ text, ...fields }, persist) {
+    let open
+    try {
+      open = await listOpen()
+    } catch {
+      signal.throwIfAborted()
+      return { ok: false, reason: '无法查询目标 Orca 会话。' }
+    }
+    const { key, link } = fields
+    const known = conversations.get(key)
+    const base = { mode: 'conversation', ...fields, text }
+    if (known && open.has(known)) {
+      const input = { ...base, chat: known, requestId: newRequestId() }
+      persist?.(input)
+      return settle(input, input.requestId, persist)
+    }
+    const input = { ...base, chat: 'new', previous: known ?? null,
+      text: known ? continuationNote(link) + text : text, requestId: newRequestId() }
+    persist?.(input)
+    return settle(input, input.requestId, persist)
+  }
+
+  function postComments(events, persist) {
+    return exclusive(commentKey(events[0]), async () => {
+      const details = await readCommentDetails(readComment, events, signal, timeout)
+      if (!Array.isArray(details)) return details
+      return deliver({ key: commentKey(events[0]), link: details[0].url ?? undefined, subject: commentSubject(details[0]),
+        text: renderComments(details, events, source, NO_REPLY_NOTE) }, persist)
+    })
+  }
+
   return {
     async post(events, persist) {
       const first = events[0]
+      if (isCommentEvent(first)) return postComments(events, persist)
       const direct = first.type === 'bot_direct_message' || first.type === 'direct_message'
       const readSignal = AbortSignal.any([signal, AbortSignal.timeout(timeout)])
       const chat = direct ? null : await readChatInfo(first.chat_id, readSignal)
@@ -246,43 +279,39 @@ function createConversationDelivery({ entry, target, readMessages, readChat, con
           if (!readSignal.aborted && !(error instanceof LarkError)) throw error
           return { ok: false, reason: '飞书原文读取失败。' }
         }
-        let open
-        try {
-          open = await listOpen()
-        } catch {
-          signal.throwIfAborted()
-          return { ok: false, reason: '无法查询目标 Orca 会话。' }
-        }
-        const text = renderBody(messages, events, NO_REPLY_NOTE)
         const firstMessage = messages.find(({ message_id }) => message_id === first.message_id)
-        const link = messageLink(firstMessage, first)
-        const name = senderName(firstMessage)
         const label = direct ? undefined : topicLabel(await titleMessage(titleMessageId(first, chat), messages, readSignal))
-        const subject = chatSubject({ direct, senderName: name, chatName: chat?.name, label })
-        const known = conversations.get(key)
         const aliases = replyKeys(events, chat)
-        const base = { mode: 'conversation', key, link, subject, text, ...(aliases.length && { replyKeys: aliases }) }
-        if (known && open.has(known)) {
-          const input = { ...base, chat: known, requestId: newRequestId() }
-          persist?.(input)
-          return settle(input, input.requestId, persist)
-        }
-        const input = { ...base, chat: 'new', previous: known ?? null,
-          text: known ? continuationNote(link) + text : text, requestId: newRequestId() }
-        persist?.(input)
-        return settle(input, input.requestId, persist)
+        return deliver({ key, link: messageLink(firstMessage, first), text: renderBody(messages, events, NO_REPLY_NOTE),
+          subject: chatSubject({ direct, senderName: senderName(firstMessage), chatName: chat?.name, label }),
+          ...(aliases.length && { replyKeys: aliases }) }, persist)
       })
     },
     replay: (input, requestId) => exclusive(input.key, () => settle(input, requestId))
   }
 }
 
+// Comment details for each event, or a failed delivery result when reading timed out.
+async function readCommentDetails(readComment, events, signal, timeout) {
+  if (!readComment) return { ok: false, reason: '未配置文档评论读取。' }
+  const readSignal = AbortSignal.any([signal, AbortSignal.timeout(timeout)])
+  try {
+    const details = []
+    for (const event of events) details.push(await readComment(event, readSignal))
+    return details
+  } catch (error) {
+    signal.throwIfAborted()
+    if (!readSignal.aborted) throw error
+    return { ok: false, reason: '飞书文档评论读取超时。' }
+  }
+}
+
 export const ORCA_BATCH_LIMIT = 10
 
-export function createOrcaDelivery({ entry, target, readMessages, signal, timeout, invoke = execute,
+export function createOrcaDelivery({ entry, target, readMessages, readComment, signal, timeout, invoke = execute,
   sendTimeout = 75_000, readChat, conversations, newRequestId = randomUUID, now = Date.now, log }) {
   const perConversation = target.perConversation && conversations && createConversationDelivery({
-    entry, target, readMessages, readChat, conversations, signal, timeout, invoke, sendTimeout, newRequestId, now, log })
+    entry, target, readMessages, readComment, readChat, conversations, signal, timeout, invoke, sendTimeout, newRequestId, now, log })
   async function send({ sessionId, text }, requestId) {
     // Orca generates the ID on the initial CLI call. Its replay flag can only recover that existing request.
     const args = ['agent', 'send', '--id', `orca_session_id:${sessionId}`, `--text=${text}`,
@@ -321,7 +350,11 @@ export function createOrcaDelivery({ entry, target, readMessages, signal, timeou
       let text
       if (payload.type === 'delivery_test') text = `${source}\n\n${testLabel}。`
       else if (payload.type === 'login_expired') text = `${source}\n\n飞书用户登录自 ${payload.time} 起失效，请检查原有用户授权。`
-      else {
+      else if (isCommentEvent(events[0])) {
+        const details = await readCommentDetails(readComment, events, signal, timeout)
+        if (!Array.isArray(details)) return details
+        text = renderComments(details, events, source)
+      } else {
         const readSignal = AbortSignal.any([signal, AbortSignal.timeout(timeout)])
         try {
           text = renderBody(await readMessages(events.map(({ message_id }) => message_id), readSignal), events)

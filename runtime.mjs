@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { configure, InputError, readLocalConfig } from './config.mjs'
 import { createLark, findLarkEntry, isChatId, isMessageId, isThreadId, LarkError } from './lark.mjs'
 import { createBotSource, heartbeatMs } from './sources/lark-bot/index.mjs'
+import { createCommentReader } from './sources/lark-bot/comment-details.mjs'
 import { appendLog, appendUnexpectedError, logLine } from './log.mjs'
 import { createOrcaHistory, deliveryEvidence, findOrcaEntry } from './orca-history.mjs'
 import { orcaSendWaker } from './wakers/orca-send/index.mjs'
@@ -274,11 +275,13 @@ async function main(argv, signal) {
     if (source) await source.init()
     else if (state?.get('identity')?.type === 'lark-bot') throw new InputError('此数据目录属于机器人来源。')
     const { createChecker, createWebhook } = await import('./bridge.mjs')
+    const readDocComment = config.botSource?.docComments ? createCommentReader(lark) : null
+    const readComment = readDocComment && ((event, readSignal) => readDocComment(event, state.get('identity')?.ownerId, readSignal))
     const readHistory = createOrcaHistory({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal, log })
     const routes = writable ? config.routes.map(({ webhookUrl, ...route }) => {
       if (!route.orca) return { ...route, waker: webhookWaker(createWebhook(webhookUrl, runSignal, fetch, Date.now, config.postTimeoutMs), readHistory) }
       const waker = orcaSendWaker({
-        entry: findOrcaEntry(config.orcaEntry), target: route.orca, readMessages: lark.readDeliveryMessages,
+        entry: findOrcaEntry(config.orcaEntry), target: route.orca, readMessages: lark.readDeliveryMessages, readComment,
         signal: runSignal, timeout: config.postTimeoutMs, log,
         ...(route.orca.perConversation && { readChat: lark.chatInfo, conversations: {
           get: (key) => state.orcaConversationChat(route.name, key),
