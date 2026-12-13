@@ -1,7 +1,7 @@
 import { isChatId, SEARCH_TYPES } from './lark.mjs'
 
 export const USER_EVENT_TYPES = [...SEARCH_TYPES, 'overflow', 'chat_update', 'thread_update', 'login_expired']
-export const BOT_EVENT_TYPES = ['bot_mentioned', 'bot_direct_message', 'overflow']
+export const BOT_EVENT_TYPES = ['bot_mentioned', 'bot_direct_message', 'bot_topic_reply', 'overflow']
 export const EVENT_TYPES = [...new Set([...USER_EVENT_TYPES, ...BOT_EVENT_TYPES])]
 const connectorHosts = new Set(['connector.orca.dev', 'connector.onorca.dev', 'hooks.orca.dev'])
 export const isRouteName = (value) => typeof value === 'string' && /^[a-z0-9-]+$/.test(value)

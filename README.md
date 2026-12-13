@@ -172,11 +172,22 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 在 Orca bot 路由上设置 `"orcaChatPerConversation": true` 后，每个飞书会话进入目标 bot 的一个独立 chat，Home 不再接收这些消息。默认关闭，不能与 `orcaChat` 同时配置。
 
 - 话题群按话题区分。普通群按群和回复的根消息区分，没有根消息的点名归入该群自己的 chat。私聊按对方区分。
-- 会话的第一条消息用 `orca orchestration send --chat new --type handoff` 新开 chat，标题为「群名 · 话题标题或 MR 号」，私聊为「私聊 · 对方姓名」。后续消息用 `--chat <ID>` 投到同一个 chat，正文格式与 Home 直投相同。
+- 会话的第一条消息用 `orca orchestration send --chat new --type handoff` 新开 chat，标题为「群名 · 话题标题或 MR 号」，私聊为「私聊 · 对方姓名」。后续消息用 `--chat <ID>` 投到同一个 chat，正文格式与 Home 直投相同，末尾另加一句：这条由 IM Hub 自动投递，不用回复发送方 im-hub。Orca 只有 handoff 和 question 能新开 chat，二者都会请对方回复，而 IM Hub 没有会话接收回复。
+- 普通群里没有根消息的点名，之后对它的回复（包括话题回复）进同一个 chat，除非这条回复链已经有自己的 chat。
 - 会话与 chat 的对应关系存在实例数据目录的状态库里，重启后沿用。chat 被 Orca 关闭后，下一条消息新开 chat，正文注明接续之前的会话并附话题链接，再更新对应关系。
 - 每次发送前生成 request ID 并写入状态库。回应中断或进程重启后，小桥按同一 request ID 重放核实，不会重复新开 chat。
 - 群名和群类型以机器人身份读取。读取失败时标题写「飞书群聊」，带话题编号的消息按话题区分。
 - `test-delivery` 和登录失效提醒仍发往 Home。
+
+### 跟进机器人参与过的话题
+
+在 lark-bot 来源上设置 `"followTopics": true`，并在路由的 `types` 里加入 `bot_topic_reply`（未写 `types` 的路由接收全部类型）。之后，机器人参与过的话题里，没有 @ 它的跟帖也会转给它。默认关闭。
+
+- 参与过指以下两种情况。一是机器人在该话题里被 @ 过：小桥收到点名时，把它的 thread_id、根消息和这条消息本身记入状态库。二是机器人在该话题里回复过：机器人事件不含它自己的消息，所以遇到未记录话题里的回复时，小桥以机器人身份读取该话题最近 50 条消息的发送方，看是否有本应用。同一话题 2 分钟内只读一次。话题的第一条消息和没有 thread_id 的引用回复不读历史。
+- 只转跟帖。同群里不属于这些话题的消息、机器人自己的消息、其他应用的消息都不转。`allowedChats` 照常生效。
+- 跟帖以 `bot_topic_reply` 类型投递。开启按会话分 chat 时，跟帖进该话题已有的 chat。正文在「时间」下多一行 `话题跟帖 thread_id <omt_…>`，没有 thread_id 时为 `话题跟帖 root_id <om_…>`。
+- 话题 30 天没有新消息后不再跟进。读历史失败时跳过这条跟帖，并在日志里记一行，不含消息内容。
+- 需要应用已开通「获取群组中所有消息」权限（`im:message.group_msg`），机器人才能收到没有 @ 它的群消息，也才能读取话题历史。
 
 ### 交接长连接
 

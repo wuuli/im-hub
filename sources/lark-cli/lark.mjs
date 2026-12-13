@@ -260,6 +260,23 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       }
       return { ownerId: reply.open_id, type: 'lark-bot', profile }
     },
+    // The bot's own messages carry the app ID as sender, not its open_id.
+    async appId() {
+      const reply = await command('auth.app', ['auth', 'status', '--json'])
+      if (typeof reply.appId !== 'string' || !/^cli_[a-zA-Z0-9]{1,96}$/.test(reply.appId)) {
+        throw new LarkError('无法确认飞书应用编号。', 'invalid')
+      }
+      return reply.appId
+    },
+    async threadSenders(threadId, requestSignal) {
+      if (!isThreadId(threadId)) throw new LarkError('飞书话题编号无效。', 'invalid')
+      const reply = await command('thread.senders', [
+        'api', 'GET', MESSAGES_PATH, '--as', identity, '--params', JSON.stringify({
+          container_id_type: 'thread', container_id: threadId, page_size: '50', sort_type: 'ByCreateTimeDesc' }),
+        '--jq', '{ok, identity, data: {items: ((.data.items // []) | map(.sender | {id, sender_type}))}}'
+      ], requestSignal)
+      return readItems(reply, identity)
+    },
     async readMessages(ids) {
       const reply = await api('message.read', 'GET', `${MESSAGES_PATH}/mget`, {
         params: { message_ids: ids }, jq: '{ok, identity, data: {items: .data.items}}'

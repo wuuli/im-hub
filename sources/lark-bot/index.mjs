@@ -1,22 +1,42 @@
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { LarkError, spawnLark, terminate } from '../lark-cli/lark.mjs'
+import { isMessageId, isThreadId, LarkError, spawnLark, terminate } from '../lark-cli/lark.mjs'
 import { toEvent } from '../lark-cli/events.mjs'
 import { hubMessage } from '../../message.mjs'
 
 const eventKey = 'im.message.receive_v1'
 const fields = '{type,message_id,chat_id,chat_type,create_time,sender_id,sender_type,thread_id,root_id,mentions:[(.mentions // [])[] | {id}]}'
 export const heartbeatMs = 15_000
+export const REPLY_CHECK_MS = 2 * 60_000
+
+function groupMessage(input, auth, allowedChats) {
+  return input?.type === eventKey && input.sender_id !== auth.ownerId && input.sender_type === 'user' &&
+    input.chat_type === 'group' && Array.isArray(input.mentions) &&
+    (!allowedChats || allowedChats.includes(input.chat_id))
+}
+
+const hubEvent = (input, type, auth) => {
+  const event = toEvent({ ...input, sender: { id: input.sender_id, sender_type: input.sender_type } },
+    type, auth, { start: 0, baseline: 0, end: Infinity })
+  if (event) return hubMessage({ ...event, type: `bot_${event.type}` }, auth.ownerId)
+}
 
 export function botMessage(input, auth, { allowedChats, includeDirect = true }) {
-  if (input?.type !== eventKey || input.sender_id === auth.ownerId || input.sender_type !== 'user') return
-  const direct = input.chat_type === 'p2p'
-  if (direct && !includeDirect) return
-  if (!direct && (input.chat_type !== 'group' || !Array.isArray(input.mentions) ||
-      (allowedChats && !allowedChats.includes(input.chat_id)))) return
-  const event = toEvent({ ...input, sender: { id: input.sender_id, sender_type: input.sender_type } },
-    direct ? 'direct_message' : 'mentioned', auth, { start: 0, baseline: 0, end: Infinity })
-  if (event) return hubMessage({ ...event, type: `bot_${event.type}` }, auth.ownerId)
+  if (input?.type === eventKey && input.chat_type === 'p2p') {
+    if (input.sender_id === auth.ownerId || input.sender_type !== 'user' || !includeDirect) return
+    return hubEvent(input, 'direct_message', auth)
+  }
+  if (groupMessage(input, auth, allowedChats)) return hubEvent(input, 'mentioned', auth)
+}
+
+// Topic IDs a group message belongs to: its thread and the message its reply chain starts from.
+export const replyTopics = (input) => [input.thread_id, input.root_id].filter((id) => isThreadId(id) || isMessageId(id))
+
+// A group message that does not mention the bot, posted in a topic. Whether the bot took part is checked by the caller.
+export function topicReply(input, auth, { allowedChats }) {
+  if (!groupMessage(input, auth, allowedChats) || input.mentions.some(({ id } = {}) => id === auth.ownerId) ||
+      !replyTopics(input).length) return
+  return hubEvent(input, 'topic_reply', auth)
 }
 
 export function connectionCheck(record, profile, now) {
@@ -118,6 +138,50 @@ export function createBotSource({ entry, config, lark, state, signal, log, spawn
       }
     }
   }
+  // Bot events never include the bot's own messages, so a reply it posted is found in the thread history.
+  let appId
+  const appIdOnce = () => appId ??= lark.appId().catch((error) => {
+    appId = undefined
+    throw error
+  })
+  const replyChecks = new Map()
+  function repliedIn(thread) {
+    const at = now()
+    const cached = replyChecks.get(thread)
+    if (cached && cached.until > at) return cached.result
+    for (const [key, { until }] of replyChecks) if (until <= at) replyChecks.delete(key)
+    const result = (async () => {
+      const [app, senders] = await Promise.all([appIdOnce(), lark.threadSenders(thread, signal)])
+      return senders.some(({ id, sender_type: type }) => type === 'app' && id === app)
+    })()
+    replyChecks.set(thread, { result, until: at + REPLY_CHECK_MS })
+    return result
+  }
+  async function follow(input, message, admit) {
+    const topics = replyTopics(input)
+    if (!state.followsTopic(topics, now())) {
+      // A message that starts its own topic has no replies of the bot yet.
+      if (!isThreadId(input.thread_id) || !isMessageId(input.root_id) || input.root_id === input.message_id) return
+      if (!await repliedIn(input.thread_id) || signal.aborted) return
+    }
+    state.followTopics(topics, now())
+    admit([message])
+  }
+  function receive(input, admit) {
+    const message = botMessage(input, auth, config)
+    if (message) {
+      if (config.followTopics && message.kind === 'bot_mentioned') {
+        state.followTopics([...replyTopics(input), input.message_id], now())
+      }
+      return admit([message])
+    }
+    const reply = config.followTopics && topicReply(input, auth, config)
+    if (reply) {
+      follow(input, reply, admit).catch((error) => {
+        if (!signal.aborted) log(`话题跟帖未能核对机器人是否参与（${error instanceof LarkError ? error.message : '内部错误'}），已跳过。`)
+      })
+    }
+  }
   async function listen(admit) {
     try {
       while (!signal.aborted) {
@@ -128,10 +192,7 @@ export function createBotSource({ entry, config, lark, state, signal, log, spawn
             mark('ready')
             log('机器人消息消费进程就绪。')
           },
-          receive(input) {
-            const message = botMessage(input, auth, config)
-            if (message) admit([message])
-          }
+          receive: (input) => receive(input, admit)
         })
         if (signal.aborted) break
         if (readyAt && now() - readyAt >= 30_000) retryMs = 1000

@@ -6,6 +6,7 @@ import { createSubscriptionStore, matchingSubscription, subscriptionSchema } fro
 
 export const HOUR_MS = 3_600_000
 export const VERIFY_DELAY_MS = 60_000
+export const FOLLOW_TOPIC_MS = 30 * 24 * HOUR_MS
 
 export class StateError extends Error {}
 
@@ -83,6 +84,7 @@ function prepareSchema(db) {
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (route, conversation)
       );
+      CREATE TABLE IF NOT EXISTS followed_topics (topic TEXT PRIMARY KEY, seen_at_ms INTEGER NOT NULL);
       ${subscriptionSchema}
     `)
     if (!db.prepare('PRAGMA table_info(verification_batches)').all().some(({ name }) => name === 'review_until_ms')) {
@@ -513,6 +515,19 @@ export function openState(directory, writable = false, acquireLock = writable) {
         db.prepare(`INSERT INTO orca_conversation_chats (route, conversation, chat_id, updated_at_ms)
           VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(route, conversation, chatId, at)
       return result.changes > 0
+    },
+    // Topics the bot was mentioned in or replied to; activity keeps them followed for FOLLOW_TOPIC_MS.
+    followTopics(topics, at) {
+      transaction(db, () => {
+        db.prepare('DELETE FROM followed_topics WHERE seen_at_ms < ?').run(at - FOLLOW_TOPIC_MS)
+        const insert = db.prepare(`INSERT INTO followed_topics (topic, seen_at_ms) VALUES (?, ?)
+          ON CONFLICT(topic) DO UPDATE SET seen_at_ms=MAX(seen_at_ms, excluded.seen_at_ms)`)
+        for (const topic of new Set(topics)) insert.run(topic, at)
+      })
+    },
+    followsTopic(topics, at) {
+      const select = db.prepare('SELECT 1 FROM followed_topics WHERE topic=? AND seen_at_ms >= ?')
+      return topics.some((topic) => select.get(topic, at - FOLLOW_TOPIC_MS) !== undefined)
     },
     failVerification(route, event, ambiguous, nextCheck, orcaResult) {
       transaction(db, () => {

@@ -16,6 +16,13 @@ export function conversationKey(event, chat) {
   return event.root_id ? `group:${event.chat_id}:${event.root_id}` : `group:${event.chat_id}`
 }
 
+// Keys that later replies to these top-level messages will use, so a reply chain continues in the
+// chat its first message went to.
+export function replyKeys(events, chat) {
+  return [...new Set(events.filter((event) => !isDirect(event) && !event.root_id && !event.thread_id)
+    .map((event) => conversationKey({ ...event, root_id: event.message_id }, chat)))]
+}
+
 // The message whose text names the conversation, if any: the root of a reply or topic.
 export function titleMessageId(event, chat) {
   if (isDirect(event)) return undefined
