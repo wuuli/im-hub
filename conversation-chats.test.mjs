@@ -87,7 +87,7 @@ test('per-conversation routes are opt-in and exclude a pinned chat', () => {
 })
 
 test('the conversation chat mapping survives a restart and only replaces the chat a caller saw', (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'im-hub-conversation-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'message-hub-conversation-test-'))
   let state = openState(directory, true)
   t.after(() => {
     state.close()
@@ -348,7 +348,7 @@ test('per-conversation checks need only the bot chat list and status notices kee
 })
 
 test('a restart during a new-chat send replays the stored request and keeps the chat for later messages', async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'im-hub-conversation-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'message-hub-conversation-test-'))
   const orca = fakeOrca()
   const feishu = fakeFeishu()
   feishu.add('om_a1', 'topic start')

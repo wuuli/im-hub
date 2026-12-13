@@ -4,7 +4,9 @@ import { dirname } from 'node:path'
 const maxLogBytes = 5 * 1024 * 1024
 const unexpectedMarker = ' unexpected_error '
 const dayMs = 24 * 60 * 60 * 1000
-const logPrefix = '[im-hub] '
+const logPrefix = '[message-hub] '
+// Logs written before the rename keep their prefix until rotation.
+const legacyLogPrefix = '[im-hub] '
 const redacted = '[已隐藏]'
 const sourceDirectory = new URL('.', import.meta.url).href
 
@@ -59,7 +61,8 @@ export function recentUnexpectedErrors(path, now) {
       throw error
     }
     for (const line of log.split('\n')) {
-      const start = line.startsWith(logPrefix) ? logPrefix.length : 0
+      const prefix = [logPrefix, legacyLogPrefix].find((value) => line.startsWith(value))
+      const start = prefix?.length ?? 0
       if (!line.startsWith(unexpectedMarker, start + 24)) continue
       const time = Date.parse(line.slice(start, start + 24))
       // A rotation between the two reads can expose one entry in both files.

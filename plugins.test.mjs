@@ -79,7 +79,7 @@ test('next selects the highest eligible release while beta never reads next', ()
 })
 
 test('previous release can resume, deliver and advance an upgraded database before a second upgrade', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'im-hub-rollback-'))
+  const dir = mkdtempSync(join(tmpdir(), 'message-hub-rollback-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   // Run the actual old store, including its schema initialization and all writes.
   for (const file of ['state.mjs', 'subscriptions.mjs']) {

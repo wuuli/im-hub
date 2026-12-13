@@ -20,7 +20,7 @@ const event = (id, type = 'bot_topic_reply', thread = 'omt_fakeA') => ({
 })
 
 function fixture(t, settings = { sources }, routes = [{ name: 'first' }]) {
-  const root = mkdtempSync(join(tmpdir(), 'im-hub-batches-'))
+  const root = mkdtempSync(join(tmpdir(), 'message-hub-batches-'))
   const directory = join(root, '.bridge')
   const config = { ...settings, routes: routes.map(({ name }) => ({ name, orcaBot: `bot:${name}` })) }
   writeFileSync(join(root, 'config.local.json'), JSON.stringify(config))

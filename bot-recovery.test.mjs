@@ -435,7 +435,7 @@ test('CLI queues an exact time range alongside a running daemon and retries part
       encoding: 'utf8',
       timeout: 10000,
       windowsHide: true,
-      env: { ...process.env, IM_HUB_HOME: root }
+      env: { ...process.env, MESSAGE_HUB_HOME: root }
     })
   const fields = { allowedChats: [group] }
   writeFileSync(

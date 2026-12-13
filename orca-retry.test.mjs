@@ -55,7 +55,7 @@ function fakeOrca() {
 }
 
 function harness(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'im-hub-orca-retry-'))
+  const directory = mkdtempSync(join(tmpdir(), 'message-hub-orca-retry-'))
   const orca = fakeOrca()
   let failReads = 0
   let reads = 0

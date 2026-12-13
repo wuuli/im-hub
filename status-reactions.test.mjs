@@ -214,7 +214,7 @@ test('a partial failure keeps what was done and the reason per message', async (
 })
 
 test('the mark command prints JSON with the instance reactions and requires a bot source', async (context) => {
-  const root = mkdtempSync(join(tmpdir(), 'im-hub-mark-'))
+  const root = mkdtempSync(join(tmpdir(), 'message-hub-mark-'))
   context.after(() => rmSync(root, { recursive: true, force: true }))
   writeFileSync(join(root, 'config.local.json'), JSON.stringify({ sources: [{ ...source, ackReaction: 'Typing', doneReaction: 'CheckMark' }] }))
   const feishu = fakeFeishu()

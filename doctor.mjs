@@ -146,7 +146,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
       try { await lark.checkChat(id); ok = true } catch { signal.throwIfAborted() }
     }
     const next = ok ? '用户身份可读。' : !auth ? '请先完成飞书用户登录。' : auth.canRefresh ?
-      '请等 im-hub 轮询续期后复查。' : '请检查该群的成员身份、读取权限及网络，再复查。'
+      '请等 message-hub 轮询续期后复查。' : '请检查该群的成员身份、读取权限及网络，再复查。'
     add('watch_chat', `监听群 #${index + 1}`, ok, next)
   }
 
@@ -160,7 +160,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
         add('subscription_wake', `${bot} 订阅叫醒`, false, subscriptionProblem(problem), { severity: 'warning', problem })
       }
     } catch {
-      add('subscriptions', 'bot 订阅', false, '无法读取 im-hub 订阅状态。')
+      add('subscriptions', 'bot 订阅', false, '无法读取 message-hub 订阅状态。')
     }
   }
 
@@ -190,7 +190,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
         lastRoundAt = time
         const age = now() - Date.parse(time)
         recent = age >= 0 && age <= (config?.intervalSeconds ?? 60) * 3000
-        roundNext = recent ? `${time}。` : `${time}。请检查 im-hub 是否仍在轮询。`
+        roundNext = recent ? `${time}。` : `${time}。请检查 message-hub 是否仍在轮询。`
       }
     } catch {
       roundNext = '无法读取轮询记录，请检查本地状态。'
@@ -205,7 +205,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
     add('unexpected_errors', '最近 24 小时意外错误', false, '无法读取本地日志。', { count: null })
   }
   const present = (entry) => typeof entry === 'string' && existsSync(join(packageRoot, entry))
-  add('package', 'im-hub 安装入口', present(manifest.bin?.['im-hub']) && present(manifest.bin?.['im-hub-daemon']),
+  add('package', 'message-hub 安装入口', present(manifest.bin?.['message-hub']) && present(manifest.bin?.['message-hub-daemon']),
     '检查 CLI 和常驻进程入口。')
   const versionOk = versionPattern.test(manifest.version)
   add('version', '运行版本', versionOk, versionOk ? manifest.version : '版本无效。')
@@ -216,6 +216,6 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
   } catch {
     add('update_result', '上次更新', false, '无法读取更新记录。', { severity: 'warning' })
   }
-  add('mcp', 'MCP stdio 入口', present(manifest.bin?.['im-hub-mcp']) && existsSync(join(packageRoot, 'server.mjs')), 'im-hub-mcp')
+  add('mcp', 'MCP stdio 入口', present(manifest.bin?.['message-hub-mcp']) && existsSync(join(packageRoot, 'server.mjs')), 'message-hub-mcp')
   return { ok: checks.every((check) => check.ok), checks }
 }

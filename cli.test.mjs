@@ -37,7 +37,7 @@ globalThis.fetch = () => { throw new Error('Fixture forbids network requests') }
   // Allow the CLI to finish after its Windows task query reaches its own 10-second timeout.
   function run(config, override, command = ['status'], timeout = 25_000) {
     writeFileSync(join(directory, 'config.local.json'), JSON.stringify(config))
-    const env = { ...process.env, IM_HUB_HOME: directory, FEISHU_BRIDGE_TASK: 'FixtureMissingTask' }
+    const env = { ...process.env, MESSAGE_HUB_HOME: directory, FEISHU_BRIDGE_TASK: 'FixtureMissingTask' }
     delete env.ORCA_WEBHOOK_URL
     if (override !== undefined) env.ORCA_WEBHOOK_URL = override
     const result = spawnSync(process.execPath, ['cli.mjs', ...command], { cwd: directory, encoding: 'utf8', env, timeout })
@@ -159,7 +159,7 @@ test('run recovers a polling round and exits only after five consecutive unexpec
   assert.match(result.stdout, /轮询连续 5 轮遇到意外错误/)
   const logFile = join(directory, '.bridge', 'bridge.log')
   const log = readFileSync(logFile, 'utf8')
-  assert.ok(log.trimEnd().split('\n').every((line) => line.startsWith('[im-hub] ')))
+  assert.ok(log.trimEnd().split('\n').every((line) => line.startsWith('[message-hub] ')))
   const entries = log.split('\n').filter((line) => line.includes(' unexpected_error '))
     .map((line) => JSON.parse(line.slice(line.indexOf(' {') + 1)))
   assert.deepEqual(entries.map(({ consecutive }) => consecutive), [1, 1, 2, 3, 4, 5])
@@ -204,6 +204,7 @@ test('counts only unexpected errors from the last 24 hours across both log files
   const { directory } = cliFixture(context)
   const path = join(directory, 'bridge.log')
   writeFileSync(path, '2026-01-02T11:00:00.000Z unexpected_error {}\n2026-01-02T11:01:00.000Z normal\n')
-  writeFileSync(`${path}.1`, '2026-01-01T11:59:59.999Z unexpected_error {}\n2026-01-01T12:00:00.000Z unexpected_error {}\n')
-  assert.equal(recentUnexpectedErrors(path, Date.parse('2026-01-02T12:00:00Z')), 2)
+  writeFileSync(`${path}.1`, '2026-01-01T11:59:59.999Z unexpected_error {}\n2026-01-01T12:00:00.000Z unexpected_error {}\n' +
+    '[im-hub] 2026-01-02T10:00:00.000Z unexpected_error {}\n[message-hub] 2026-01-02T10:30:00.000Z unexpected_error {}\n')
+  assert.equal(recentUnexpectedErrors(path, Date.parse('2026-01-02T12:00:00Z')), 4)
 })

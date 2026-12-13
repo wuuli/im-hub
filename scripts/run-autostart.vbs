@@ -3,6 +3,8 @@ Option Explicit
 Dim shell, args, command
 Set args = WScript.Arguments
 Set shell = CreateObject("WScript.Shell")
+shell.Environment("Process")("MESSAGE_HUB_HOME") = args(2)
+' Releases installed before the rename read only the legacy variable.
 shell.Environment("Process")("IM_HUB_HOME") = args(2)
 shell.Environment("Process")("FEISHU_BRIDGE_TASK") = args(3)
 

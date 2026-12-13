@@ -147,7 +147,7 @@ export async function checkForUpdate({ root, settings, gate, signal, now = Date.
       if (installed.name !== manifest.name || installed.version !== target) throw new Error('安装结果与目标版本不符')
       stage = 'check'
       const { stdout } = await execute(process.execPath, [join(candidate, 'self-check.mjs')], {
-        ...options, cwd: candidate, env: { ...env, IM_HUB_HOME: root }, timeout: 15_000
+        ...options, cwd: candidate, env: { ...env, MESSAGE_HUB_HOME: root, IM_HUB_HOME: root }, timeout: 15_000
       })
       if (JSON.parse(stdout).version !== target) throw new Error('自检报告的版本不符')
       changeRecord(root, (record) => ({ ...stamp(), active: slot, previous: record.active ?? null,

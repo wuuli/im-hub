@@ -26,7 +26,7 @@ const mention = {
 const direct = { ...mention, chat_type: 'p2p', chat_id: 'oc_fakeDm', message_id: 'om_fakeDirect', mentions: [] }
 
 function fixture(context) {
-  const root = mkdtempSync(join(tmpdir(), 'im-hub-bot-'))
+  const root = mkdtempSync(join(tmpdir(), 'message-hub-bot-'))
   context.after(() => rmSync(root, { recursive: true, force: true }))
   return root
 }
@@ -198,7 +198,7 @@ test('only the daemon starts the fixture listener and stores allowed metadata in
   const root = fixture(context)
   const entry = join(root, 'fixture.mjs')
   const directory = join(root, '.bridge')
-  const env = { ...process.env, IM_HUB_HOME: root }
+  const env = { ...process.env, MESSAGE_HUB_HOME: root }
   writeFileSync(join(root, 'config.local.json'), JSON.stringify({
     sources: [{ ...config, allowedChats: [mention.chat_id], includeDirect: false }],
     routes: [route], larkCliEntry: entry, orcaCliEntry: join(root, 'unused')

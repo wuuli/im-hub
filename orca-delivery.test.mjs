@@ -24,7 +24,7 @@ const event = {
 }
 
 function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'im-hub-orca-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'message-hub-orca-test-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const entry = join(directory, 'fake-orca.mjs')
   const home = join(directory, 'home.txt')
