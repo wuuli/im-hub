@@ -251,6 +251,12 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
   }
 
   return {
+    // A raw read-only API call under this identity, for readers kept in their own modules.
+    async query(operation, method, path, { params = {}, data, jq }, requestSignal = signal) {
+      return command(operation, ['api', method, path, '--as', identity, '--params', JSON.stringify(params),
+        ...(data ? ['--data', JSON.stringify(data)] : []), '--jq', jq], requestSignal)
+    },
+    identity,
     async botIdentity() {
       const reply = await api('bot.info', 'GET', '/open-apis/bot/v3/info', {
         params: {}, jq: '{ok, identity, open_id: (.data.open_id // .data.bot.open_id // .bot.open_id)}'

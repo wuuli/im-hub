@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { isMessageId, isThreadId, LarkError, spawnLark, terminate } from '../lark-cli/lark.mjs'
 import { toEvent } from '../lark-cli/events.mjs'
 import { hubMessage } from '../../message.mjs'
+import { createCommentListener } from './comments.mjs'
 
 const eventKey = 'im.message.receive_v1'
 const fields = '{type,message_id,chat_id,chat_type,create_time,sender_id,sender_type,thread_id,root_id,mentions:[(.mentions // [])[] | {id}]}'
@@ -51,7 +52,8 @@ export function connectionCheck(record, profile, now) {
   return { status, ok: status === 'ready', next }
 }
 
-function consume({ entry, profile, signal, spawn, ready, receive, log }) {
+// One lark-cli consumer per event key; all of them share the profile's single event bus connection.
+export function consume({ entry, profile, eventKey, fields, signal, spawn, ready, receive, log }) {
   const child = spawn(entry, ['--profile', profile, 'event', 'consume', eventKey, '--as', 'bot', '--jq', fields], 'pipe')
   return new Promise((resolve, reject) => {
     let output
@@ -104,8 +106,11 @@ function consume({ entry, profile, signal, spawn, ready, receive, log }) {
   })
 }
 
-export function createBotSource({ entry, config, lark, state, signal, log, spawn = spawnLark, pause = sleep, now = Date.now }) {
+export function createBotSource({ entry, config, lark, state, signal: outer, log, spawn = spawnLark, pause = sleep, now = Date.now }) {
   const { profile } = config
+  // Lets a failed consumer stop the other one.
+  const halt = new AbortController()
+  const signal = AbortSignal.any([outer, halt.signal])
   let auth
   let status
   let retryMs = 1000
@@ -198,15 +203,16 @@ export function createBotSource({ entry, config, lark, state, signal, log, spawn
       })
     }
   }
-  async function listen(admit) {
+  async function listenMessages(admit, opened) {
     try {
       while (!signal.aborted) {
         let readyAt
-        const code = await consume({ entry, profile, signal, spawn, log,
+        const code = await consume({ entry, profile, eventKey, fields, signal, spawn, log,
           ready() {
             readyAt = now()
             mark('ready')
             log('机器人消息消费进程就绪。')
+            opened?.()
           },
           receive: (input) => receive(input, admit)
         })
@@ -219,5 +225,27 @@ export function createBotSource({ entry, config, lark, state, signal, log, spawn
       mark('stopped')
     }
   }
-  return { id: 'feishu', type: 'lark-bot', init, listen, heartbeat: () => mark(status) }
+  const comments = config.docComments && createCommentListener({ consume, entry, profile, state, auth: () => auth,
+    signal, spawn, log, pause, now })
+  async function listen(admit) {
+    if (!comments) return listenMessages(admit)
+    let opened
+    const ready = new Promise((resolve) => { opened = resolve })
+    const tasks = [listenMessages(admit, opened), comments.listen(admit, ready)]
+    try {
+      // Either consumer failing ends both, like a failure of the message consumer alone.
+      await Promise.race(tasks)
+      await Promise.all(tasks)
+    } catch (error) {
+      halt.abort()
+      throw error
+    } finally {
+      opened()
+      await Promise.allSettled(tasks)
+    }
+  }
+  return { id: 'feishu', type: 'lark-bot', init, listen, heartbeat: () => {
+    mark(status)
+    comments?.heartbeat()
+  } }
 }

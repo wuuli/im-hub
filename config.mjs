@@ -35,7 +35,8 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   if (config.sources !== undefined) {
     const source = Array.isArray(config.sources) && config.sources.length === 1 && config.sources[0]
     const bot = source?.type === 'lark-bot'
-    const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect', 'followTopics', 'ackReaction'] : ['id', 'type', 'profile']
+    const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect', 'followTopics', 'ackReaction',
+      'docComments'] : ['id', 'type', 'profile']
     if (!source || source.id !== 'feishu' || (!bot && source.type !== 'lark-cli') ||
         Object.keys(source).some((key) => !keys.includes(key)) ||
         (source.profile !== undefined && typeof source.profile !== 'string') ||
@@ -59,6 +60,9 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
       if (reaction !== undefined && typeof reaction !== 'boolean' &&
           !(typeof reaction === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(reaction))) {
         throw new InputError('ackReaction 必须是布尔值或飞书表情类型（emoji_type）。')
+      }
+      if (source.docComments !== undefined && typeof source.docComments !== 'boolean') {
+        throw new InputError('docComments 必须是布尔值。')
       }
       if (config.watchChats?.length) throw new InputError('lark-bot 不支持 watchChats，请用 allowedChats 限定群聊。')
       botSource = { ...source, ackReaction: reaction === true ? DEFAULT_ACK_REACTION : reaction || undefined }

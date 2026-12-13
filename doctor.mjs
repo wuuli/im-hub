@@ -59,6 +59,14 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
     } catch {
       add('bot_connection', '机器人消息连接', false, '无法读取本地连接记录。')
     }
+    if (config.botSource.docComments) {
+      try {
+        const { ok, next, status } = connectionCheck(await readBotConnection?.('botCommentConnection'), config.profile, now())
+        add('bot_comment_connection', '文档评论连接', ok, next, { status })
+      } catch {
+        add('bot_comment_connection', '文档评论连接', false, '无法读取本地连接记录。')
+      }
+    }
   } else {
     let authProblem
     if (lark && config) {

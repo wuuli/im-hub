@@ -2,10 +2,21 @@
 // thread/root distinction matters for old queued rows and link-less notifications.
 const kinds = { direct_message: 'direct', chat_update: 'watched' }
 const types = { direct: 'direct_message', watched: 'chat_update' }
+// Document comment notices name a comment thread on a document instead of a chat.
+export const COMMENT_TYPES = ['bot_doc_comment']
+const commentFields = ['file_token', 'file_type', 'comment_id', 'reply_id', 'notice_type']
+
 export function hubMessage(event, account = null) {
   if (event.key && event.conversation) return event
   const source = event.source ?? 'feishu'
   const id = event.message_id
+  if (COMMENT_TYPES.includes(event.type)) {
+    const senderId = event.sender_open_id ?? event.senderOpenId ?? null
+    return { source, account, id, key: `${source}:${id}`, kind: event.type,
+      conversation: { kind: 'doc_comment', id: event.comment_id, parent: event.file_token },
+      sender: { id: senderId, is_self: Boolean(account && senderId === account), is_bot: false },
+      time: event.time, comment: Object.fromEntries(commentFields.map((key) => [key, event[key]])), includeSender: true }
+  }
   const topic = event.thread_id ?? event.root_id
   const dm = event.type === 'direct_message' || event.type === 'bot_direct_message'
   const senderId = event.sender_open_id ?? event.senderOpenId ?? null
@@ -22,6 +33,9 @@ export function hubMessage(event, account = null) {
 
 export function notificationEvent(message) {
   const { conversation, sender, includeSender, thread, root, chatLink, ownWatched } = message
+  if (message.comment) {
+    return { type: message.kind, message_id: message.id, ...message.comment, sender_open_id: sender.id, time: message.time }
+  }
   return { type: types[message.kind] ?? message.kind, chat_id: conversation.parent ?? conversation.id,
     message_id: message.id, ...(thread && { thread_id: thread }), ...(root && { root_id: root }),
     ...(includeSender && { sender_open_id: sender.id }), time: message.time, message_link: message.link,
