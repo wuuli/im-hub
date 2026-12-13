@@ -29,13 +29,30 @@ function readConfigFile(path, label, optional = false) {
 }
 
 export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
+  let botSource
   if (config.sources !== undefined) {
     const source = Array.isArray(config.sources) && config.sources.length === 1 && config.sources[0]
-    if (!source || source.id !== 'feishu' || source.type !== 'lark-cli' ||
-        Object.keys(source).some((key) => !['id', 'type', 'profile'].includes(key)) ||
+    const bot = source?.type === 'lark-bot'
+    const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect'] : ['id', 'type', 'profile']
+    if (!source || source.id !== 'feishu' || (!bot && source.type !== 'lark-cli') ||
+        Object.keys(source).some((key) => !keys.includes(key)) ||
         (source.profile !== undefined && typeof source.profile !== 'string') ||
         (source.profile !== undefined && config.larkProfile !== undefined && source.profile !== config.larkProfile)) {
-      throw new InputError('sources 只支持一个与现有配置一致的 feishu / lark-cli 来源。')
+      throw new InputError('sources 只支持一个 feishu 来源，类型为 lark-cli 或 lark-bot。')
+    }
+    if (bot) {
+      if (!source.profile?.trim() || source.profile !== source.profile.trim() || /^-|[\p{Cc}]/u.test(source.profile)) {
+        throw new InputError('lark-bot 需要明确指定 profile。')
+      }
+      if (source.allowedChats !== undefined && (!Array.isArray(source.allowedChats) || !source.allowedChats.every(isChatId))) {
+        throw new InputError('allowedChats 必须是飞书群聊编号数组。')
+      }
+      if (source.includeDirect !== undefined && typeof source.includeDirect !== 'boolean') {
+        throw new InputError('includeDirect 必须是布尔值。')
+      }
+      if (config.watchChats?.length) throw new InputError('lark-bot 不支持 watchChats，请用 allowedChats 限定群聊。')
+      botSource = source
+      override = undefined
     }
     config = { ...config, larkProfile: source.profile ?? config.larkProfile }
   }
@@ -88,6 +105,7 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
         url.username || url.password || url.search || url.hash) throw new InputError('更新源需要 HTTPS 地址或本地绝对目录。')
   }
   return {
+    ...(botSource && { botSource }),
     update: { enabled: update.enabled ?? false, channel, registry },
     routes: configureRoutes(config, override),
     intervalSeconds, watchChats: [...new Set(watchChats)], topicLimit,

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { configure, InputError, readLocalConfig } from './config.mjs'
 import { createLark, findLarkEntry, isChatId, isMessageId, isThreadId, LarkError } from './lark.mjs'
+import { createBotSource, heartbeatMs } from './sources/lark-bot/index.mjs'
 import { appendLog, appendUnexpectedError, logLine } from './log.mjs'
 import { createOrcaHistory, deliveryEvidence, findOrcaEntry } from './orca-history.mjs'
 import { orcaSendWaker } from './wakers/orca-send/index.mjs'
@@ -240,6 +241,7 @@ async function main(argv, signal) {
   }
   if (command === 'add-chat') {
     const config = configure(readLocalConfig(root) ?? {})
+    if (config.botSource) throw new InputError('请在机器人来源的 allowedChats 中配置群聊。')
     const lark = createLark({ entry: findLarkEntry(config.entry), profile: config.profile, signal })
     await addChat({ root, lockConfig, lark, ...args })
     console.log('监听群已添加。')
@@ -253,6 +255,9 @@ async function main(argv, signal) {
     const config = configure(readLocalConfig(root) ?? {})
     webhookUrls = config.routes.map(({ webhookUrl }) => webhookUrl).filter(Boolean)
     validateRoutes(config.routes)
+    if (config.botSource && (command !== 'run' || !config.routes.length)) {
+      throw new InputError('机器人来源需要配置投递路由并使用 run，无法单次轮询。')
+    }
     console.log(`Webhook ${config.routes.some(({ webhookUrl }) => webhookUrl) ? '已配置' : '未配置'}`)
     if (config.routes.some(({ orca }) => orca)) console.log('Orca bot 路由已配置。')
     if (scheduled && !config.routes.length) throw new InputError('后台任务需要配置投递路由。')
@@ -263,7 +268,11 @@ async function main(argv, signal) {
     if (scheduled) log('后台任务已启动。')
     const runtime = new AbortController()
     const runSignal = AbortSignal.any([signal, runtime.signal])
-    const lark = createLark({ entry: findLarkEntry(config.entry), profile: config.profile, signal: runSignal, log })
+    const entry = findLarkEntry(config.entry)
+    const lark = createLark({ entry, profile: config.profile, signal: runSignal, log, bot: Boolean(config.botSource) })
+    const source = config.botSource && createBotSource({ entry, config: config.botSource, lark, state, signal: runSignal, log })
+    if (source) await source.init()
+    else if (state?.get('identity')?.type === 'lark-bot') throw new InputError('此数据目录属于机器人来源。')
     const { createChecker, createWebhook } = await import('./bridge.mjs')
     const readHistory = createOrcaHistory({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal, log })
     const routes = writable ? config.routes.map(({ webhookUrl, ...route }) => {
@@ -275,12 +284,12 @@ async function main(argv, signal) {
       return { ...route, waker }
     }) : []
     checker = createChecker({
-      lark, state, routes, signal: runSignal, log, since, pageLimit: command === '--once' ? 3 : 1,
+      lark, source, state, routes, signal: runSignal, log, since, pageLimit: command === '--once' ? 3 : 1,
       watchLogin: command === 'run', watchChats: config.watchChats, topicLimit: config.topicLimit,
       batch: config.batch, backgroundDelivery: command === 'run', postTimeoutMs: config.postTimeoutMs,
       readHistory
     })
-    const subscriptionOrca = writable && createSubscriptionOrca({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal })
+    const subscriptionOrca = writable && !source && createSubscriptionOrca({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal })
     checker.start()
     if (command === '--once') {
       const result = await checker.poll()
@@ -302,14 +311,14 @@ async function main(argv, signal) {
     const gate = deliveryGate()
     let switched = false
     async function poll() {
-      const intervalMs = config.intervalSeconds * 1000
+      const intervalMs = source ? heartbeatMs : config.intervalSeconds * 1000
       let consecutive = 0
       while (!runSignal.aborted) {
         const started = Date.now()
         let interval = intervalMs
         try {
-          const result = await checker.poll()
-          if (result.loginExpired) interval = expiredLoginInterval
+          if (source) source.heartbeat()
+          else if ((await checker.poll()).loginExpired) interval = expiredLoginInterval
           consecutive = 0
         } catch (error) {
           runSignal.throwIfAborted()
@@ -326,7 +335,7 @@ async function main(argv, signal) {
             }
           }
         }
-        if (consecutive === 0 && writable && !runSignal.aborted) state.set('lastRoundAt', isoTime(Date.now()))
+        if (!source && consecutive === 0 && writable && !runSignal.aborted) state.set('lastRoundAt', isoTime(Date.now()))
         if (config.update.enabled && await checkForUpdate({ root, settings: config.update, gate, signal: runSignal })) {
           switched = true
           runtime.abort()
@@ -355,7 +364,7 @@ async function main(argv, signal) {
       }
     }
     const loops = [poll(), ...routes.map(deliver), ...routes.filter(({ automationId, orca }) => automationId || orca).map(verify),
-      ...(writable ? [wake()] : [])]
+      ...(checker.listen ? [checker.listen()] : writable ? [wake()] : [])]
     try {
       await Promise.all(loops)
       if (switched) return 'reload'

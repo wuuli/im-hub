@@ -7,7 +7,7 @@ export function hubMessage(event, account = null) {
   const source = event.source ?? 'feishu'
   const id = event.message_id
   const topic = event.thread_id ?? event.root_id
-  const dm = event.type === 'direct_message'
+  const dm = event.type === 'direct_message' || event.type === 'bot_direct_message'
   const senderId = event.sender_open_id ?? event.senderOpenId ?? null
   return { source, account, id, key: `${source}:${id}`, kind: kinds[event.type] ?? event.type,
     conversation: topic && !dm ? { kind: 'thread', id: topic, parent: event.chat_id } :

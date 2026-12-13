@@ -29,6 +29,8 @@ export const isThreadId = () => false
 export const SEARCH_TYPES = ['mentioned', 'direct_message']
 export const REQUIRED_SCOPES = []
 export const findLarkEntry = () => undefined
+export const spawnLark = () => { throw new Error('Fixture forbids event streams') }
+export const terminate = () => {}
 export const createLark = () => ${larkBody}
 globalThis.fetch = () => { throw new Error('Fixture forbids network requests') }
 `)

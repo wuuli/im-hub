@@ -1,5 +1,6 @@
 import { checkWebhookTarget } from './wakers/webhook/index.mjs'
 import { createLarkSource } from './sources/lark-cli/index.mjs'
+import { connectionCheck } from './sources/lark-bot/index.mjs'
 import { configure, readLocalConfig } from './config.mjs'
 import { createLark, findLarkEntry, REQUIRED_SCOPES } from './lark.mjs'
 import { describeSubscription } from './subscription-cli.mjs'
@@ -21,7 +22,7 @@ export function supportedNode(version) {
   return Boolean(match && Number(match[1]) >= 13)
 }
 
-export async function doctor({ root, signal, backgroundStatus, readLastRound, readVerification, readSubscriptions, readUnexpectedErrors,
+export async function doctor({ root, signal, backgroundStatus, readLastRound, readBotConnection, readVerification, readSubscriptions, readUnexpectedErrors,
   platform = process.platform, version = process.version, now = Date.now, resolveEntry = findLarkEntry, makeLark = createLark,
   makeOrcaWaker = orcaSendWaker }) {
   const checks = []
@@ -51,22 +52,31 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
     '请运行 npm i -g @larksuite/cli，或在本地配置 larkCliEntry。')
 
   let auth
-  let authProblem
-  if (lark && config) {
-    try { auth = await createLarkSource({ lark }).health() } catch (error) { authProblem = error.kind }
-    signal.throwIfAborted()
-  }
-  const authNext = auth ? (auth.canRefresh ? '本地登录可续期。' : '本地登录有效。') :
-    !lark || !config ? '请先修复 CLI 入口和本地配置，再检查用户登录。' :
-      authProblem === 'auth' ? '请发起飞书用户授权，并请用户在浏览器完成。' :
-        '请在本地检查 lark-cli auth status --json；首次使用需初始化应用配置。'
-  add('lark_auth', '飞书用户登录', Boolean(auth), authNext)
+  if (config?.botSource) {
+    try {
+      const { ok, next, status } = connectionCheck(await readBotConnection?.(), config.profile, now())
+      add('bot_connection', '机器人消息连接', ok, next, { status })
+    } catch {
+      add('bot_connection', '机器人消息连接', false, '无法读取本地连接记录。')
+    }
+  } else {
+    let authProblem
+    if (lark && config) {
+      try { auth = await createLarkSource({ lark }).health() } catch (error) { authProblem = error.kind }
+      signal.throwIfAborted()
+    }
+    const authNext = auth ? (auth.canRefresh ? '本地登录可续期。' : '本地登录有效。') :
+      !lark || !config ? '请先修复 CLI 入口和本地配置，再检查用户登录。' :
+        authProblem === 'auth' ? '请发起飞书用户授权，并请用户在浏览器完成。' :
+          '请在本地检查 lark-cli auth status --json；首次使用需初始化应用配置。'
+    add('lark_auth', '飞书用户登录', Boolean(auth), authNext)
 
-  const missingScopes = auth ? REQUIRED_SCOPES.filter((scope) => !auth.scopes?.includes(scope)) : null
-  add('lark_scopes', '飞书只读权限', missingScopes?.length === 0,
-    missingScopes === null ? '请先完成用户登录，再核对四项权限。' :
-      missingScopes.length ? `缺少 ${missingScopes.join('、')}。请带上已有全部 scope 一起补授权。` : '四项权限齐全。',
-    { missingScopes })
+    const missingScopes = auth ? REQUIRED_SCOPES.filter((scope) => !auth.scopes?.includes(scope)) : null
+    add('lark_scopes', '飞书只读权限', missingScopes?.length === 0,
+      missingScopes === null ? '请先完成用户登录，再核对四项权限。' :
+        missingScopes.length ? `缺少 ${missingScopes.join('、')}。请带上已有全部 scope 一起补授权。` : '四项权限齐全。',
+      { missingScopes })
+  }
 
   add('config', 'config.local.json', Boolean(configPresent && config), !config ? '请修正本地 JSON 配置。' :
     !configPresent ? '复制自动化卡片地址后运行 set-webhook --from-clipboard 创建。' : '配置存在且可读。')
@@ -97,7 +107,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
     }
   }
 
-  if (!config?.watchChats.length) {
+  if (!config?.botSource && !config?.watchChats.length) {
     add('watch_chat', '监听群', Boolean(config), config ? '未配置监听群。' : '请先修正本地 JSON 配置。')
   }
   for (const [index, id] of (config?.watchChats ?? []).entries()) {
@@ -111,7 +121,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
     add('watch_chat', `监听群 #${index + 1}`, ok, next)
   }
 
-  if (readSubscriptions && nodeOk) {
+  if (!config?.botSource && readSubscriptions && nodeOk) {
     try {
       const { subscriptions, problems } = await readSubscriptions(now())
       add('subscriptions', 'bot 订阅', true, `${subscriptions.length} 条。`,
@@ -140,7 +150,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
   let roundNext = '请启动轮询或执行 node cli.mjs --once 建立首轮记录。'
   let recent = false
   if (!nodeOk) roundNext = '请先启用受支持的 Node.js，再读取轮询记录。'
-  else {
+  else if (!config?.botSource) {
     try {
       const time = await readLastRound()
       if (typeof time === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(time) &&
@@ -154,7 +164,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
       roundNext = '无法读取轮询记录，请检查本地状态。'
     }
   }
-  add('last_round', '最近一轮', recent, roundNext, { lastRoundAt })
+  if (!config?.botSource) add('last_round', '最近一轮', recent, roundNext, { lastRoundAt })
   try {
     const count = await readUnexpectedErrors(now())
     add('unexpected_errors', '最近 24 小时意外错误', count === 0,

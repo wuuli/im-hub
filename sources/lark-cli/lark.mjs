@@ -81,7 +81,7 @@ export function findLarkEntry(configuredEntry) {
   return entry
 }
 
-function terminate(child) {
+export function terminate(child) {
   if (!child.pid || child.exitCode !== null) return
   try {
     if (WINDOWS) {
@@ -98,18 +98,22 @@ function terminate(child) {
   }
 }
 
-function execute(entry, args, signal) {
-  signal.throwIfAborted()
+export function spawnLark(entry, args, stdin = 'ignore') {
   const env = {
     ...process.env,
     LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
     LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1'
   }
   delete env.ORCA_WEBHOOK_URL
+  return spawn(process.execPath, [entry, ...args], {
+    env, stdio: [stdin, 'pipe', 'pipe'], detached: !WINDOWS, windowsHide: true
+  })
+}
+
+function execute(entry, args, signal) {
+  signal.throwIfAborted()
   return new Promise((resolveResult, reject) => {
-    const child = spawn(process.execPath, [entry, ...args], {
-      env, stdio: ['ignore', 'pipe', 'pipe'], detached: !WINDOWS, windowsHide: true
-    })
+    const child = spawnLark(entry, args)
     let failure
     function stop(error) {
       if (failure) return
@@ -192,8 +196,8 @@ export function interpretAuth(reply, now) {
 
 const isoSeconds = (time) => new Date(time).toISOString().replace(/\.\d{3}Z$/, '+00:00')
 
-function readItems(reply) {
-  if (reply.identity !== 'user' || reply.ok !== true || !Array.isArray(reply.data?.items)) {
+function readItems(reply, identity = 'user') {
+  if (reply.identity !== identity || reply.ok !== true || !Array.isArray(reply.data?.items)) {
     throw new LarkError('飞书未返回完整的消息列表，保留原游标。', 'invalid')
   }
   return reply.data.items
@@ -209,7 +213,8 @@ function readPage(reply, pageToken) {
   return { items, nextPage: hasMore ? nextPage : null }
 }
 
-export function createLark({ entry, profile, signal, invoke = execute, now = Date.now, log }) {
+export function createLark({ entry, profile, signal, invoke = execute, now = Date.now, log, bot = false }) {
+  const identity = bot ? 'bot' : 'user'
   const failures = new Map()
   async function command(operation, args, requestSignal = signal) {
     const globalArgs = profile ? ['--profile', profile] : []
@@ -240,24 +245,33 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
   function api(operation, method, path, { params, data, jq, onRequest }) {
     onRequest?.()
     return command(operation, [
-      'api', method, path, '--as', 'user', '--params', JSON.stringify(params),
+      'api', method, path, '--as', identity, '--params', JSON.stringify(params),
       ...(data ? ['--data', JSON.stringify(data)] : []), '--jq', jq
     ])
   }
 
   return {
+    async botIdentity() {
+      const reply = await api('bot.info', 'GET', '/open-apis/bot/v3/info', {
+        params: {}, jq: '{ok, identity, open_id: (.data.open_id // .data.bot.open_id // .bot.open_id)}'
+      })
+      if (!bot || reply.identity !== 'bot' || !reply.ok || !isOpenId(reply.open_id)) {
+        throw new LarkError('无法确认飞书机器人身份。', 'invalid', 'identity')
+      }
+      return { ownerId: reply.open_id, type: 'lark-bot', profile }
+    },
     async readMessages(ids) {
       const reply = await api('message.read', 'GET', `${MESSAGES_PATH}/mget`, {
         params: { message_ids: ids }, jq: '{ok, identity, data: {items: .data.items}}'
       })
-      return readItems(reply)
+      return readItems(reply, identity)
     },
     async readDeliveryMessages(ids, requestSignal) {
       const reply = await command('message.delivery_read', [
-        'im', '+messages-mget', '--as', 'user', '--no-reactions', '--message-ids', ids.join(','),
+        'im', '+messages-mget', '--as', identity, '--no-reactions', '--message-ids', ids.join(','),
         '--jq', '{ok, identity, data: {items: [.data.messages[] | {message_id, msg_type, deleted, content, message_app_link, sender: (.sender | {id, name})}]}}'
       ], requestSignal)
-      return readItems(reply)
+      return readItems(reply, identity)
     },
     async readContext(target, count = 10) {
       const reply = await api('message.context', 'GET', MESSAGES_PATH, {
@@ -265,7 +279,7 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
           page_size: String(count), sort_type: 'ByCreateTimeDesc' },
         jq: '{ok, identity, data: {items: .data.items}}'
       })
-      return readItems(reply)
+      return readItems(reply, identity)
     },
     async auth() {
       return interpretAuth(await command('auth.status', ['auth', 'status', '--json']), now())
