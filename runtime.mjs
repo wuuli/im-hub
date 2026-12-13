@@ -340,7 +340,7 @@ async function main(argv, signal) {
           }
         }
         if (!source && consecutive === 0 && writable && !runSignal.aborted) state.set('lastRoundAt', isoTime(Date.now()))
-        if (config.update.enabled && await checkForUpdate({ root, settings: config.update, gate, signal: runSignal })) {
+        if (config.update.enabled && await checkForUpdate({ root, settings: config.update, gate, signal: runSignal, log })) {
           switched = true
           runtime.abort()
           return
