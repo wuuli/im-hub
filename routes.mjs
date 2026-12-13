@@ -1,7 +1,7 @@
 import { isChatId, SEARCH_TYPES } from './lark.mjs'
 
 export const USER_EVENT_TYPES = [...SEARCH_TYPES, 'overflow', 'chat_update', 'thread_update', 'login_expired']
-export const BOT_EVENT_TYPES = ['bot_mentioned', 'bot_direct_message', 'overflow']
+export const BOT_EVENT_TYPES = ['bot_mentioned', 'bot_direct_message', 'bot_topic_reply', 'overflow']
 export const EVENT_TYPES = [...new Set([...USER_EVENT_TYPES, ...BOT_EVENT_TYPES])]
 const connectorHosts = new Set(['connector.orca.dev', 'connector.onorca.dev', 'hooks.orca.dev'])
 export const isRouteName = (value) => typeof value === 'string' && /^[a-z0-9-]+$/.test(value)
@@ -33,8 +33,10 @@ export function configureRoutes(config, override) {
     names.set(name, (names.get(name) ?? 0) + 1)
   }
   return entries.map((entry, index) => {
-    const { name, types, chats, automationId, orcaBot, orcaChat, includeOwnWatchedMessages } = entry ?? {}
-    const orca = orcaBot !== undefined || orcaChat !== undefined || includeOwnWatchedMessages !== undefined
+    const { name, types, chats, automationId, orcaBot, orcaChat, includeOwnWatchedMessages,
+      orcaChatPerConversation } = entry ?? {}
+    const orca = orcaBot !== undefined || orcaChat !== undefined || includeOwnWatchedMessages !== undefined ||
+      orcaChatPerConversation !== undefined
     const validName = isRouteName(name)
     const validTypes = types === undefined || (Array.isArray(types) && types.every((type) => EVENT_TYPES.includes(type)))
     const validChats = chats === undefined || (Array.isArray(chats) && chats.every(isChatId))
@@ -52,6 +54,10 @@ export function configureRoutes(config, override) {
       else if (entry.webhookUrl || automationId !== undefined) error = 'Orca bot 路由不能同时配置 Webhook 或自动化。'
       else if (includeOwnWatchedMessages !== undefined && typeof includeOwnWatchedMessages !== 'boolean') {
         error = 'includeOwnWatchedMessages 必须是布尔值。'
+      } else if (orcaChatPerConversation !== undefined && typeof orcaChatPerConversation !== 'boolean') {
+        error = 'orcaChatPerConversation 必须是布尔值。'
+      } else if (orcaChatPerConversation === true && orcaChat !== undefined) {
+        error = 'orcaChatPerConversation 不能与 orcaChat 同时配置。'
       }
     }
     else if (automationId !== undefined && !isAutomationId(automationId)) error = 'automationId 必须是 Orca 自动化的 UUID。'
@@ -60,7 +66,8 @@ export function configureRoutes(config, override) {
     }
     return {
       name: validName ? name : `（第 ${index + 1} 条）`, webhookUrl, error,
-      ...(orca && { orca: { bot: orcaBot, chat: isAutomationId(orcaChat) ? orcaChat.toLowerCase() : undefined },
+      ...(orca && { orca: { bot: orcaBot, chat: isAutomationId(orcaChat) ? orcaChat.toLowerCase() : undefined,
+        ...(orcaChatPerConversation === true && { perConversation: true }) },
         includeOwnWatchedMessages: includeOwnWatchedMessages === true }),
       ...(!orca && canVerify && isAutomationId(automationId) && { automationId: automationId.toLowerCase() }),
       types: validTypes ? types && [...new Set(types)] : null,

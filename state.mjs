@@ -6,6 +6,7 @@ import { createSubscriptionStore, matchingSubscription, subscriptionSchema } fro
 
 export const HOUR_MS = 3_600_000
 export const VERIFY_DELAY_MS = 60_000
+export const FOLLOW_TOPIC_MS = 30 * 24 * HOUR_MS
 
 export class StateError extends Error {}
 
@@ -78,6 +79,12 @@ function prepareSchema(db) {
         actor TEXT NOT NULL, at_ms INTEGER NOT NULL, note TEXT NOT NULL,
         PRIMARY KEY (route, message_id)
       );
+      CREATE TABLE IF NOT EXISTS orca_conversation_chats (
+        route TEXT NOT NULL, conversation TEXT NOT NULL, chat_id TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (route, conversation)
+      );
+      CREATE TABLE IF NOT EXISTS followed_topics (topic TEXT PRIMARY KEY, seen_at_ms INTEGER NOT NULL);
       ${subscriptionSchema}
     `)
     if (!db.prepare('PRAGMA table_info(verification_batches)').all().some(({ name }) => name === 'review_until_ms')) {
@@ -491,10 +498,36 @@ export function openState(directory, writable = false, acquireLock = writable) {
       })
     },
     prepareOrcaAttempt(route, event, input) {
-      const result = db.prepare(`UPDATE verification_batches SET orca_input=?
+      // A request ID chosen before sending lets a restart replay the same request instead of sending again.
+      const result = db.prepare(`UPDATE verification_batches SET orca_input=?, orca_request_id=COALESCE(?,orca_request_id)
         WHERE status='pending' AND id=(SELECT verification_id FROM messages WHERE route=? AND key=?)`)
-        .run(JSON.stringify(input), route, messageKey(event))
+        .run(JSON.stringify(input), input.requestId ?? null, route, messageKey(event))
       if (!result.changes) throw new StateError('缺少 Orca 在途投递记录。')
+    },
+    orcaConversationChat(route, conversation) {
+      return db.prepare('SELECT chat_id FROM orca_conversation_chats WHERE route=? AND conversation=?')
+        .get(route, conversation)?.chat_id
+    },
+    // Compare and set: only replace the chat the caller saw, so a late replay cannot override a newer chat.
+    setOrcaConversationChat(route, conversation, chatId, expected, at) {
+      const result = expected ? db.prepare(`UPDATE orca_conversation_chats SET chat_id=?, updated_at_ms=?
+        WHERE route=? AND conversation=? AND chat_id=?`).run(chatId, at, route, conversation, expected) :
+        db.prepare(`INSERT INTO orca_conversation_chats (route, conversation, chat_id, updated_at_ms)
+          VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(route, conversation, chatId, at)
+      return result.changes > 0
+    },
+    // Topics the bot was mentioned in or replied to; activity keeps them followed for FOLLOW_TOPIC_MS.
+    followTopics(topics, at) {
+      transaction(db, () => {
+        db.prepare('DELETE FROM followed_topics WHERE seen_at_ms < ?').run(at - FOLLOW_TOPIC_MS)
+        const insert = db.prepare(`INSERT INTO followed_topics (topic, seen_at_ms) VALUES (?, ?)
+          ON CONFLICT(topic) DO UPDATE SET seen_at_ms=MAX(seen_at_ms, excluded.seen_at_ms)`)
+        for (const topic of new Set(topics)) insert.run(topic, at)
+      })
+    },
+    followsTopic(topics, at) {
+      const select = db.prepare('SELECT 1 FROM followed_topics WHERE topic=? AND seen_at_ms >= ?')
+      return topics.some((topic) => select.get(topic, at - FOLLOW_TOPIC_MS) !== undefined)
     },
     failVerification(route, event, ambiguous, nextCheck, orcaResult) {
       transaction(db, () => {
