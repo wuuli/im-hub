@@ -210,7 +210,7 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
     }
   }
   const comments = config.docComments && createCommentListener({ consume, entry, profile, state, auth: () => auth,
-    replies: config.docCommentReplies, signal, spawn, log, pause, now })
+    signal, spawn, log, pause, now })
   async function listen(admit) {
     if (!comments) return listenMessages(admit)
     let opened

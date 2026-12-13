@@ -30,7 +30,7 @@ function header(details, event) {
 }
 
 function entry(details, event) {
-  const kind = event.type === 'bot_doc_comment_reply' ? '评论串跟帖（未 @ 机器人）' : `${kinds[event.notice_type]}，@ 了机器人`
+  const kind = `${kinds[event.notice_type]}，@ 了机器人`
   const name = details.author.name ? line(details.author.name, 80) : '飞书未提供'
   return `${kind}\n回复 id ${event.reply_id}\n评论人 ${name}（open_id ${event.sender_open_id}）\n时间 ${details.time}\n`
 }

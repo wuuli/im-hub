@@ -3,7 +3,7 @@
 const kinds = { direct_message: 'direct', chat_update: 'watched' }
 const types = { direct: 'direct_message', watched: 'chat_update' }
 // Document comment notices name a comment thread on a document instead of a chat.
-export const COMMENT_TYPES = ['bot_doc_comment', 'bot_doc_comment_reply']
+export const COMMENT_TYPES = ['bot_doc_comment']
 const commentFields = ['file_token', 'file_type', 'comment_id', 'reply_id', 'notice_type']
 
 export function hubMessage(event, account = null) {

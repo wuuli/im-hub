@@ -1,6 +1,5 @@
-// Cloud document comment notices for the bot: comments or replies that mention it and, optionally,
-// later replies in a comment thread it was mentioned in. The event carries IDs only; the delivery
-// reads the comment text, quote, title and author name when it posts.
+// Cloud document comment notices for the bot: comments and replies that mention it. The event carries
+// IDs only; the delivery reads the comment text, quote, title and author name when it posts.
 import { setTimeout as sleep } from 'node:timers/promises'
 import { hubMessage } from '../../message.mjs'
 import { isoTime, messageTime } from '../lark-cli/events.mjs'
@@ -12,20 +11,15 @@ export const COMMENT_FIELDS = '{type,event_id,timestamp,file_token,file_type,com
 export const COMMENT_FILE_TYPES = ['doc', 'docx', 'sheet', 'file', 'slides', 'wiki']
 const isToken = (value) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)
 
-// The comment thread a notice belongs to, shared by the comment and all of its replies.
-export const commentThread = ({ file_token, comment_id }) => `doc:${file_token}:${comment_id}`
-
 export function commentMessage(input, auth) {
   if (input?.type !== COMMENT_EVENT_KEY || !isOpenId(input.from_open_id) || input.from_open_id === auth.ownerId ||
       (input.from_user_type != null && input.from_user_type !== 'user') || !COMMENT_FILE_TYPES.includes(input.file_type) ||
       ![input.file_token, input.comment_id, input.reply_id].every(isToken) ||
-      !['add_comment', 'add_reply'].includes(input.notice_type) || typeof input.is_mentioned !== 'boolean') return
-  // Feishu sends unmentioned notices only for replies in threads the bot takes part in.
-  if (!input.is_mentioned && input.notice_type !== 'add_reply') return
+      !['add_comment', 'add_reply'].includes(input.notice_type) || input.is_mentioned !== true) return
   const time = messageTime(input.timestamp)
   if (!Number.isFinite(time)) return
   return hubMessage({
-    type: input.is_mentioned ? 'bot_doc_comment' : 'bot_doc_comment_reply',
+    type: 'bot_doc_comment',
     // The reply ID names the notice: an added comment carries its first reply, which holds the comment body.
     message_id: `doc_${input.reply_id}`,
     file_token: input.file_token, file_type: input.file_type, comment_id: input.comment_id, reply_id: input.reply_id,
@@ -33,7 +27,7 @@ export function commentMessage(input, auth) {
   }, auth.ownerId)
 }
 
-export function createCommentListener({ consume, entry, profile, state, auth, replies = false, signal, spawn, log,
+export function createCommentListener({ consume, entry, profile, state, auth, signal, spawn, log,
   pause = sleep, now = Date.now }) {
   let status
   let retryMs = 1000
@@ -43,15 +37,7 @@ export function createCommentListener({ consume, entry, profile, state, auth, re
   }
   function receive(input, admit) {
     const message = commentMessage(input, auth())
-    if (!message) return
-    const thread = commentThread(input)
-    if (message.kind === 'bot_doc_comment') {
-      if (replies) state.followTopics([thread], now())
-      return admit([message])
-    }
-    if (!replies || !state.followsTopic([thread], now())) return
-    state.followTopics([thread], now())
-    admit([message])
+    if (message) admit([message])
   }
   async function listen(admit, opened) {
     try {

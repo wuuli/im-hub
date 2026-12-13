@@ -10,15 +10,15 @@ import { LarkError } from './lark.mjs'
 import { hubMessage, notificationEvent } from './message.mjs'
 import { matchesRoute } from './routes.mjs'
 import { createBotSource } from './sources/lark-bot/index.mjs'
-import { COMMENT_EVENT_KEY, commentMessage, createCommentListener } from './sources/lark-bot/comments.mjs'
+import { COMMENT_EVENT_KEY, commentMessage } from './sources/lark-bot/comments.mjs'
 import { createCommentReader, PROBLEMS } from './sources/lark-bot/comment-details.mjs'
 import { openState } from './state.mjs'
 import { createOrcaDelivery, orcaSendWaker } from './wakers/orca-send/index.mjs'
 import { renderComments } from './wakers/orca-send/comments.mjs'
 
 const auth = { ownerId: 'ou_fakeBot', profile: 'fixture', type: 'lark-bot' }
-const config = { id: 'feishu', type: 'lark-bot', profile: 'fixture', docComments: true, docCommentReplies: true }
-const types = ['bot_mentioned', 'bot_direct_message', 'bot_doc_comment', 'bot_doc_comment_reply']
+const config = { id: 'feishu', type: 'lark-bot', profile: 'fixture', docComments: true }
+const types = ['bot_mentioned', 'bot_direct_message', 'bot_doc_comment']
 const route = { name: 'fixture', orcaBot: 'bot:fixture', orcaChatPerConversation: true, types }
 const notice = (fields = {}) => ({
   type: COMMENT_EVENT_KEY, event_id: 'ev_1', timestamp: '1700000000123', file_token: 'doxFakeDoc', file_type: 'docx',
@@ -32,30 +32,27 @@ function fixture(context) {
   return root
 }
 
-test('document comments are opt-in booleans and replies need comments', () => {
+test('document comments are an opt-in boolean', () => {
   const base = { id: 'feishu', type: 'lark-bot', profile: 'fixture' }
   assert.equal(configure({ sources: [base] }).botSource.docComments, undefined)
   assert.equal(configure({ sources: [{ ...base, docComments: true }] }).botSource.docComments, true)
-  assert.equal(configure({ sources: [config] }).botSource.docCommentReplies, true)
   assert.throws(() => configure({ sources: [{ ...base, docComments: 'yes' }] }), /docComments/)
-  assert.throws(() => configure({ sources: [{ ...base, docComments: true, docCommentReplies: 1 }] }), /docCommentReplies/)
-  assert.throws(() => configure({ sources: [{ ...base, docCommentReplies: true }] }), /docComments/)
+  assert.throws(() => configure({ sources: [{ ...base, docComments: true, docCommentReplies: true }] }), /sources/)
   assert.throws(() => configure({ sources: [{ id: 'feishu', type: 'lark-cli', docComments: true }] }))
 })
 
-test('comment notices count mentions, replies in followed threads only, and never the bot itself', () => {
+test('comment notices count comments and replies that mention the bot, never the bot itself', () => {
   const message = commentMessage(notice(), auth)
   assert.equal(message.kind, 'bot_doc_comment')
   assert.equal(message.id, 'doc_r1')
   assert.deepEqual(message.conversation, { kind: 'doc_comment', id: 'c1', parent: 'doxFakeDoc' })
   assert.equal(message.sender.id, 'ou_fakeAlice')
   assert.equal(message.time, '2023-11-14T22:13:20.123Z')
-  const reply = commentMessage(notice({ notice_type: 'add_reply', reply_id: 'r2', is_mentioned: false }), auth)
-  assert.equal(reply.kind, 'bot_doc_comment_reply')
   assert.equal(commentMessage(notice({ notice_type: 'add_reply', is_mentioned: true }), auth).kind, 'bot_doc_comment')
   assert.equal(commentMessage(notice({ from_user_type: null }), auth).kind, 'bot_doc_comment')
   for (const fields of [{ from_open_id: auth.ownerId }, { from_user_type: 'bot' }, { from_open_id: 'bad' },
-    { is_mentioned: false }, { is_mentioned: 'true' }, { notice_type: 'resolve' }, { file_type: 'folder' },
+    { is_mentioned: false }, { notice_type: 'add_reply', is_mentioned: false }, { is_mentioned: 'true' },
+    { notice_type: 'resolve' }, { file_type: 'folder' },
     { file_token: 'bad/token' }, { comment_id: '' }, { reply_id: undefined }, { timestamp: 'later' }, { type: 'other' }]) {
     assert.equal(commentMessage(notice(fields), auth), undefined, JSON.stringify(fields))
   }
@@ -135,40 +132,10 @@ test('the comment consumer starts after the message consumer, reconnects and ded
     assert.equal(state.get('botCommentConnection').status, 'stopped')
     assert.equal(state.get('botConnection').status, 'stopped')
     const pending = state.pending(route.name).map(({ event }) => [event.message_id, event.type])
-    assert.deepEqual(pending, [['doc_r1', 'bot_doc_comment'], ['doc_r2', 'bot_doc_comment_reply'], ['doc_r4', 'bot_doc_comment']])
+    assert.deepEqual(pending, [['doc_r1', 'bot_doc_comment'], ['doc_r4', 'bot_doc_comment']])
     assert.ok(logs.includes('文档评论消费进程就绪。'))
     assert.doesNotMatch(JSON.stringify([...logs, ...state.pending(route.name)]), /private/)
   } finally { state.close() }
-})
-
-test('unmentioned replies follow a mentioned thread only while docCommentReplies is on', async (context) => {
-  const inputs = [
-    notice({ comment_id: 'c1', reply_id: 'r1' }),
-    notice({ comment_id: 'c1', reply_id: 'r2', notice_type: 'add_reply', is_mentioned: false }),
-    notice({ comment_id: 'c2', reply_id: 'r3', notice_type: 'add_reply', is_mentioned: false })
-  ]
-  async function run(replies) {
-    const root = fixture(context)
-    const state = openState(root, true)
-    const controller = new AbortController()
-    const admitted = []
-    try {
-      const consume = async ({ eventKey, ready, receive, signal }) => {
-        assert.equal(eventKey, COMMENT_EVENT_KEY)
-        ready()
-        for (const input of inputs) receive(input)
-        controller.abort()
-        return signal.aborted ? 0 : 1
-      }
-      const listener = createCommentListener({ consume, entry: 'lark', profile: 'fixture', state, auth: () => auth, replies,
-        signal: controller.signal, log: () => {} })
-      await listener.listen((messages) => admitted.push(...messages.map(({ id }) => id)), Promise.resolve())
-      assert.equal(state.get('botCommentConnection').status, 'stopped')
-      return { admitted, followed: state.followsTopic(['doc:doxFakeDoc:c1'], Date.now()) }
-    } finally { state.close() }
-  }
-  assert.deepEqual(await run(true), { admitted: ['doc_r1', 'doc_r2'], followed: true })
-  assert.deepEqual(await run(false), { admitted: ['doc_r1'], followed: false })
 })
 
 function fakeLark({ fail = new Set(), inline = true, names = { ou_fakeAlice: 'Alice', ou_fakeBob: 'Bob' } } = {}) {
@@ -304,9 +271,9 @@ test('a comment thread gets one Orca chat named after the document, outside Home
   assert.match(orca.sends[0].body, /不要回复/)
   const chat = first.receipt.orcaSessionId
   assert.equal(map.get('doc:doxFakeDoc:c1'), chat)
-  await delivery.post({ type: 'bot_doc_comment_reply' }, [event({ reply_id: 'r2', notice_type: 'add_reply', is_mentioned: false })])
+  await delivery.post({ type: 'bot_doc_comment' }, [event({ reply_id: 'r2', notice_type: 'add_reply' })])
   assert.equal(orca.sends[1].chat, chat)
-  assert.match(orca.sends[1].body, /评论串跟帖（未 @ 机器人）/)
+  assert.match(orca.sends[1].body, /评论回复，@ 了机器人/)
   await delivery.post({ type: 'bot_doc_comment' }, [event({ comment_id: 'c2', reply_id: 'r3' })])
   assert.equal(orca.sends[2].chat, 'new')
   assert.deepEqual(reads, ['r1', 'r2', 'r3'])
