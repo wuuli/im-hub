@@ -279,7 +279,11 @@ async function main(argv, signal) {
       if (!route.orca) return { ...route, waker: webhookWaker(createWebhook(webhookUrl, runSignal, fetch, Date.now, config.postTimeoutMs), readHistory) }
       const waker = orcaSendWaker({
         entry: findOrcaEntry(config.orcaEntry), target: route.orca, readMessages: lark.readDeliveryMessages,
-        signal: runSignal, timeout: config.postTimeoutMs
+        signal: runSignal, timeout: config.postTimeoutMs, log,
+        ...(route.orca.perConversation && { readChat: lark.chatInfo, conversations: {
+          get: (key) => state.orcaConversationChat(route.name, key),
+          set: (key, chatId, expected) => state.setOrcaConversationChat(route.name, key, chatId, expected, Date.now())
+        } })
       })
       return { ...route, waker }
     }) : []

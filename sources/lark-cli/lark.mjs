@@ -273,6 +273,19 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       ], requestSignal)
       return readItems(reply, identity)
     },
+    async chatInfo(chatId, requestSignal) {
+      if (!isChatId(chatId)) throw new LarkError('飞书群聊编号无效。', 'invalid')
+      const reply = await command('chat.info', [
+        'api', 'GET', `${CHATS_PATH}/${chatId}`, '--as', identity, '--params', '{}',
+        '--jq', '{ok, identity, data: (.data | {name, chat_mode, group_message_type})}'
+      ], requestSignal)
+      const { name, chat_mode: mode, group_message_type: messageType } = reply.data ?? {}
+      if (reply.ok !== true || reply.identity !== identity || (name != null && typeof name !== 'string')) {
+        throw new LarkError('飞书未返回完整的群信息。', 'invalid')
+      }
+      return { name: name || null, topic: mode === 'topic' || messageType === 'thread',
+        known: typeof mode === 'string' || typeof messageType === 'string' }
+    },
     async readContext(target, count = 10) {
       const reply = await api('message.context', 'GET', MESSAGES_PATH, {
         params: { container_id_type: isThreadId(target) ? 'thread' : 'chat', container_id: target,

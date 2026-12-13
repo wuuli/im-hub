@@ -167,6 +167,17 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 
 群消息仅在 `mentions[].id` 包含当前机器人编号时产生 `bot_mentioned`。省略 `allowedChats` 允许所有群，空数组拒绝所有群。私聊由 `includeDirect` 独立控制，默认为 `true`，产生 `bot_direct_message`。只接收用户消息，排除机器人自身。正式接收所有点名和私聊时，去掉这两个筛选字段。路由的 `chats` 会进一步过滤所有会话，包括私聊。此来源不继承环境变量里的默认 Webhook，不做用户搜索、整群轮询或订阅取件。
 
+### 按飞书会话分 chat
+
+在 Orca bot 路由上设置 `"orcaChatPerConversation": true` 后，每个飞书会话进入目标 bot 的一个独立 chat，Home 不再接收这些消息。默认关闭，不能与 `orcaChat` 同时配置。
+
+- 话题群按话题区分。普通群按群和回复的根消息区分，没有根消息的点名归入该群自己的 chat。私聊按对方区分。
+- 会话的第一条消息用 `orca orchestration send --chat new --type handoff` 新开 chat，标题为「群名 · 话题标题或 MR 号」，私聊为「私聊 · 对方姓名」。后续消息用 `--chat <ID>` 投到同一个 chat，正文格式与 Home 直投相同。
+- 会话与 chat 的对应关系存在实例数据目录的状态库里，重启后沿用。chat 被 Orca 关闭后，下一条消息新开 chat，正文注明接续之前的会话并附话题链接，再更新对应关系。
+- 每次发送前生成 request ID 并写入状态库。回应中断或进程重启后，小桥按同一 request ID 重放核实，不会重复新开 chat。
+- 群名和群类型以机器人身份读取。读取失败时标题写「飞书群聊」，带话题编号的消息按话题区分。
+- `test-delivery` 和登录失效提醒仍发往 Home。
+
 ### 交接长连接
 
 **先停旧接收端，再启动新实例。** 同一应用的独立长连接可能分流事件，群白名单只能在事件到达后过滤。本机多个 CLI 消费进程可以共享事件总线，数据目录锁只保护一个 IM Hub 实例。`doctor` 和 `status` 不会启动消费，`--once` 不适用于机器人来源。
