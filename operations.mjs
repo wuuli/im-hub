@@ -266,8 +266,20 @@ export async function executeOperation(args, { root, signal, print = console.log
   }
   if (command === 'mark') {
     if (!config.botSource) throw new InputError('mark 需要 lark-bot 来源：表情以该实例的机器人身份添加和撤下。')
+    if (args.route && !config.routes.some(({ name }) => name === args.route)) throw new InputError('请指定已配置的路由。')
     const { doingReaction: doing, doneReaction: done } = config.botSource
     const result = await markStatus({ lark: larkClient(config, signal), ...args, doing, done, signal })
+    const marked = result.messages.filter(({ ok }) => ok).map(({ message_id }) => message_id)
+    if (!args.dryRun && marked.length && config.batch.conversationMs && config.routes.length) {
+      const state = openState(stateDirectory, true, false)
+      try {
+        const ambiguous = state.recordMarks(args.action, marked, args.route)
+        if (ambiguous.length) {
+          result.routeRequired = ambiguous
+          result.routeNote = '这些消息匹配多条路由。请带 --route 重试，以便在本地关联追加更新。'
+        }
+      } finally { state.close() }
+    }
     print(JSON.stringify(result, null, 2))
     return result.ok ? 0 : 1
   }

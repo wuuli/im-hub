@@ -154,6 +154,10 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   const quiet = config.batchQuietSeconds ?? DEFAULT_BATCH.quietMs / 1000
   const maxWait = config.batchMaxWaitSeconds ?? DEFAULT_BATCH.maxWaitMs / 1000
   const maxMessages = config.batchMaxMessages ?? DEFAULT_BATCH.maxMessages
+  const { conversationWindowSeconds = botSource ? 8 : 0 } = config
+  if (!Number.isInteger(conversationWindowSeconds) || conversationWindowSeconds < 0 || conversationWindowSeconds > 60) {
+    throw new InputError('conversationWindowSeconds 必须是 0 至 60 之间的整数。')
+  }
   if (!Number.isInteger(quiet) || quiet < 0 || quiet > 3600) {
     throw new InputError('batchQuietSeconds 必须是 0 至 3600 之间的整数。')
   }
@@ -188,7 +192,7 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
     update: { enabled: update.enabled ?? false, channel, registry },
     routes: configureRoutes(config, override),
     intervalSeconds, watchChats: [...new Set(watchChats)], topicLimit,
-    batch: { quietMs: quiet * 1000, maxWaitMs: maxWait * 1000, maxMessages },
+    batch: { quietMs: quiet * 1000, maxWaitMs: maxWait * 1000, maxMessages, conversationMs: conversationWindowSeconds * 1000 },
     entry: config.larkCliEntry, profile: config.larkProfile, orcaEntry: config.orcaCliEntry || undefined,
     postTimeoutMs: postTimeout * 1000
   }

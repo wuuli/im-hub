@@ -1,4 +1,5 @@
 import { hubMessage, notificationEvent } from './message.mjs'
+import { conversationId } from './conversation-updates.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -74,6 +75,11 @@ function prepareSchema(db) {
         orca_receipt TEXT
       );
       CREATE INDEX IF NOT EXISTS verification_route_due ON verification_batches (route, status, next_check_ms);
+      CREATE TABLE IF NOT EXISTS active_marks (
+        route TEXT NOT NULL, message_id TEXT NOT NULL, conversation TEXT NOT NULL,
+        PRIMARY KEY (route, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS active_marks_conversation ON active_marks (route, conversation);
       CREATE TABLE IF NOT EXISTS delivery_resolutions (
         route TEXT NOT NULL, message_id TEXT NOT NULL,
         outcome TEXT NOT NULL CHECK (outcome IN ('verified','closed')),
@@ -259,6 +265,37 @@ export function openState(directory, writable = false, acquireLock = writable) {
 
   return {
     resolution,
+    recordMarks(action, ids, route) {
+      const deliveries = db.prepare('SELECT route, payload, status FROM messages WHERE message_id=?')
+      const start = db.prepare('INSERT OR REPLACE INTO active_marks (route, message_id, conversation) VALUES (?, ?, ?)')
+      const finish = db.prepare('DELETE FROM active_marks WHERE route=? AND message_id=?')
+      return transaction(db, () => {
+        const ambiguous = []
+        for (const id of ids) {
+          const rows = deliveries.all(id)
+          if (!route && rows.length > 1) {
+            ambiguous.push(id)
+            continue
+          }
+          const row = route ? rows.find((row) => row.route === route) : rows[0]
+          if (!row || row.status === 'queued' || row.status === 'deferred') continue
+          if (action === 'done') finish.run(row.route, id)
+          else {
+            const key = conversationId(hubMessage(parseStateJson(row.payload)))
+            if (key) start.run(row.route, id, key)
+          }
+        }
+        return ambiguous
+      })
+    },
+    previousDelivery(route, conversation, target) {
+      const row = db.prepare(`SELECT a.message_id, b.orca_message_id FROM active_marks a
+        JOIN messages m ON m.route=a.route AND m.message_id=a.message_id
+        LEFT JOIN verification_batches b ON b.id=m.verification_id
+        WHERE a.route=? AND a.conversation=? AND m.status='delivered' AND b.automation_id IS ?
+        ORDER BY a.rowid DESC LIMIT 1`).get(route, conversation, target ?? null)
+      if (row) return { message_id: row.message_id, ...(row.orca_message_id && { orca_message_id: row.orca_message_id }) }
+    },
     orcaReceipt(route, id) {
       if (!verificationColumns.includes('orca_message_id')) return
       const receipt = verificationColumns.includes('orca_receipt') ? ', b.orca_receipt AS receipt' : ''

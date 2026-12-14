@@ -28,12 +28,12 @@ export function createWatch({ lark, state, watchChats, topicLimit, toEvent, mess
   }
 
   function deliveryCheckpoints(events, deliveredAt) {
-    const { type } = events[0]
-    if (type === 'chat_update' || type === 'thread_update') {
-      return [[type === 'chat_update' ? 'lastChatUpdate' : 'lastThreadUpdate', new Date(deliveredAt).toISOString()]]
-    }
+    const checkpoints = []
+    const at = new Date(deliveredAt).toISOString()
+    if (events.some(({ type }) => type === 'chat_update')) checkpoints.push(['lastChatUpdate', at])
+    if (events.some(({ type }) => type === 'thread_update')) checkpoints.push(['lastThreadUpdate', at])
     const mentions = events.filter((event) => event.type === 'mentioned')
-    if (!mentions.length) return []
+    if (!mentions.length) return checkpoints
     let topics = (state.get('trackedTopics') ?? []).filter((topic) => topic.expiresAt > deliveredAt)
     for (const event of mentions) {
       const threadId = event.thread_id
@@ -56,7 +56,7 @@ export function createWatch({ lark, state, watchChats, topicLimit, toEvent, mess
       topics.splice(0, excess)
       log(`话题跟踪达到上限，移除最早登记或续期的 ${excess} 个话题。`)
     }
-    return [['trackedTopics', topics]]
+    return [...checkpoints, ['trackedTopics', topics]]
   }
 
   function scopesAt(checked, groupState, topics) {
