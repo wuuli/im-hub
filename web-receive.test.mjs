@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { channelHealth, createBindings, createReceiver, webReader } from './channels/web/receive.mjs'
+import { readArgs } from './runtime.mjs'
+import { createLark } from './lark.mjs'
+
+const time = 1_700_000_000_123
+const chatId = 'oc_fixture'
+const latest = { chat_id: chatId, message_position: '17', create_time: String(time) }
+function fixture() {
+  let clock = time
+  const store = new Map()
+  store.update = (key, change) => store.set(key, change(store.get(key))).get(key)
+  const lark = { auth: () => ({ ownerId: 'ou_owner' }), chatInfo: () => ({ name: 'fixture' }), latestMetadata: () => latest }
+  const reader = { search: () => ['1', '2'], positions: (id) => [{ chatId: id, position: 17, createTime: id === '1' ? time : time + 1 }] }
+  const now = () => clock
+  const bindings = createBindings({ store, reader, lark, guard: { check() {} }, now })
+  return { store, lark, reader, bindings, now, advance(ms) { clock += ms } }
+}
+
+test('web bind accepts chat links and reads only the latest official metadata', async () => {
+  const link = `https://applink.feishu.cn/client/chat/open?openChatId=${chatId}`
+  for (const target of [chatId, link]) assert.deepEqual(readArgs(['web', 'bind', target]), { command: 'web', action: 'bind', chatId })
+  assert.throws(() => readArgs(['web', 'bind', 'invalid']))
+  const lark = createLark({ signal: new AbortController().signal, invoke: async (_, args) => {
+    const params = JSON.parse(args[args.indexOf('--params') + 1])
+    assert.equal(params.page_size, '1')
+    assert.equal(params.sort_type, 'ByCreateTimeDesc')
+    assert.doesNotMatch(args.at(-1), /content/)
+    return { code: 0, stdout: JSON.stringify({ ok: true, identity: 'user', data: { items: [latest] } }) }
+  } })
+  assert.deepEqual(await lark.latestMetadata(chatId), latest)
+})
+
+test('bindings need one matching position and exact milliseconds, current account and complete search', async () => {
+  const { bindings, reader, store, lark } = fixture()
+  assert.equal((await bindings.bind(chatId)).id, '1')
+  await assert.rejects(bindings.requireBinding(chatId, 'ou_other', null), /mapping/)
+  const original = store.get('bindings')
+  reader.search = () => []
+  await assert.rejects(bindings.bind(chatId), /mapping/)
+  reader.search = () => ['1', '2']
+  reader.positions = (id) => [{ position: 17, createTime: time, chatId: id }]
+  await assert.rejects(bindings.bind(chatId), /mapping/)
+  reader.search = () => ['1']
+  reader.positions = () => [{ position: 18, createTime: time, chatId: '1' }]
+  await assert.rejects(bindings.bind(chatId), /mapping/)
+  lark.latestMetadata = () => ({ ...latest, create_time: '1700000000' })
+  await assert.rejects(bindings.bind(chatId), /mapping/)
+  assert.deepEqual(store.get('bindings'), original)
+  await assert.rejects(webReader({ call: () => ({ hasMore: true, chats: [] }) }).search('fixture'), /mapping/)
+})
+
+test('a failed 24-hour check removes the binding and requires a new explicit bind', async () => {
+  const { bindings, reader, store, now, advance } = fixture()
+  await bindings.bind(chatId)
+  advance(86_399_999)
+  reader.search = () => []
+  await bindings.verifyNext()
+  assert.equal((await bindings.requireBinding(chatId, 'ou_owner', null)).id, '1')
+  advance(1)
+  await assert.rejects(bindings.verifyNext(), /mapping/)
+  assert.equal(channelHealth(store, now(), false).ok, false)
+  reader.search = () => ['1']
+  await assert.rejects(bindings.requireBinding(chatId, 'ou_owner', null), /mapping/)
+  await bindings.bind(chatId)
+  assert.equal(channelHealth(store, now(), false).ok, true)
+})
+
+test('pushes produce only wake hints and counters, with watched chat and self-DM filtering', async () => {
+  const { bindings, store, now, advance } = fixture()
+  await bindings.bind(chatId)
+  const hints = []
+  const receiver = createReceiver({ store, now, userId: '9', watched: (id) => id === chatId, hint: (...args) => hints.push(args) })
+  receiver.receive({ messages: [
+    { chatId: '1', createTime: time, isAtMe: true, content: 'private fixture' },
+    { chatId: '2', fromId: '9' }, { chatId: '2', fromId: '8' }, { chatId: '3' }
+  ], chats: { 2: { type: 1 } } })
+  assert.deepEqual(hints, [['mentioned'], ['chat', chatId], ['direct_message']])
+  assert.equal(store.get('ignored'), 2)
+  receiver.mention(chatId, new Date(time).toISOString())
+  assert.equal(store.has('misses'), false)
+  advance(86_400_000)
+  receiver.receive({ messages: [{ chatId: '1' }] })
+  assert.equal(hints.length, 3)
+  assert.doesNotMatch(JSON.stringify([...store]), /private fixture/)
+})
+
+test('only corresponding hints in the last two minutes count and four daily misses warn', () => {
+  const { store, now, advance } = fixture()
+  const receiver = createReceiver({ store, now, userId: '9', watched: () => false, hint() {} })
+  receiver.receive({ messages: [{ chatId: '3', createTime: time, isAtMe: true }] })
+  advance(120_001)
+  store.set('connection', { at: now(), status: 'connected' })
+  for (let i = 0; i < 4; i++) {
+    receiver.mention(chatId, new Date(time + i).toISOString())
+    assert.equal(channelHealth(store, now(), true).ok, i < 3)
+  }
+  advance(86_400_000)
+  store.set('connection', { at: now(), status: 'connected' })
+  assert.equal(channelHealth(store, now(), true).ok, true)
+})

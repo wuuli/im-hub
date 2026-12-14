@@ -338,6 +338,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
       return transaction(db, () => {
         const unmatched = []
         const admitted = []
+        const mentions = []
         const at = queuedAt ?? Date.now()
         const active = subscriptions.list(at)
         for (const input of events) {
@@ -347,6 +348,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
           const subscription = matchingSubscription(event, active)
           if (!subscription && subscriptionOnly) continue
           if (!see.run(message.source, message.id).changes) continue
+          if (event.type === 'mentioned') mentions.push(event)
           if (subscription) {
             const type = subscription.kind === 'thread' && event.type === 'chat_update' ? 'thread_update' : event.type
             subscriptions.enqueue(subscription.bot_id, {
@@ -363,7 +365,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
         if (time !== undefined) set('cursor', time)
         for (const [key, value] of checkpoints) set(key, value)
         if (subscriptionCheckpoints.length) subscriptions.advance(subscriptionCheckpoints)
-        return { unmatched, admitted }
+        return { unmatched, admitted, mentions }
       })
     },
     settleInterrupted() {

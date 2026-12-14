@@ -46,7 +46,8 @@ export function channelStore(state, name, namespace) {
   }
 }
 
-export async function runChannel({ name, plugin, options }, { root, signal, state, lark, secrets, hint, notify, log }) {
+export async function runChannel({ name, plugin, options }, { root, signal, state, lark, secrets, hint, notify, log,
+  watchChats = [], observeMentions }) {
   const safeReason = (reason) => reasons.has(reason) ? reason : 'protocol'
   const report = (reason) => log(`${name} 通道异常（${safeReason(reason)}）。`)
   const kv = (namespace) => channelStore(state, name, namespace)
@@ -59,8 +60,12 @@ export async function runChannel({ name, plugin, options }, { root, signal, stat
     }
   }
   try {
-    const { chatInfo, messageMetadata, list, messageTopic } = lark
-    await plugin.start({ options, signal, kv, lark: { chatInfo, messageMetadata, list, messageTopic },
+    const { auth, chatInfo, messageMetadata, list, messageTopic, latestMetadata } = lark
+    const watched = (chatId, at) => watchChats.includes(chatId) ||
+      (state.get('trackedTopics') ?? []).some((topic) => topic.chatId === chatId && topic.expiresAt > at) ||
+      state.subscriptions.list(at).some((item) => item.chat_id === chatId)
+    await plugin.start({ options, signal, kv, watched, observeMentions,
+      lark: { auth, chatInfo, messageMetadata, list, messageTopic, latestMetadata },
       secrets: secrets ?? plugin.credentialStore?.(root), hint, notify: notice, log: report })
   } catch {
     if (signal.aborted) return

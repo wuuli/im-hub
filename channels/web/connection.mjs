@@ -92,7 +92,10 @@ export async function connectOnce({ url, signal, guard, frames, onMessages, onOp
       guard.check()
       onOpen()
       heartbeat = timers.setInterval(() => {
-        try { send(frames.heartbeat()) } catch { finish('network') }
+        try {
+          send(frames.heartbeat())
+          onOpen()
+        } catch { finish('network') }
       }, 30_000)
     } catch { finish('network') }
   }
@@ -145,7 +148,7 @@ export async function listen(context) {
       const ticket = await account.ticket(credentials)
       const url = address(credentials, ticket)
       reason = await connectOnce({ ...context, frames, url, onOpen() {
-        openedAt = now()
+        openedAt ??= now()
         status('connected')
       } })
     } catch (error) {
