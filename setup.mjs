@@ -64,6 +64,8 @@ export function setWebhook({ root, lockConfig, clipboard = systemClipboard(), ro
     delete entry.orcaBot
     delete entry.orcaChat
     delete entry.includeOwnWatchedMessages
+    delete entry.orcaChatPerConversation
+    delete entry.orcaInboxChat
     if (automationId === undefined && parseWebhook(entries[index]?.webhookUrl)?.href !== webhookUrl) delete entry.automationId
     if (index < 0) entries.push(entry)
     else entries[index] = entry

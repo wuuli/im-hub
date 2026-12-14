@@ -179,6 +179,16 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 - 群名和群类型以机器人身份读取。读取失败时标题写「飞书群聊」，带话题编号的消息按话题区分。
 - `test-delivery` 和登录失效提醒仍发往 Home。
 
+### 固定收件 chat
+
+在 Orca bot 路由上设置 `"orcaInboxChat": "<会话 UUID>"` 后，所有飞书会话都投到目标 bot 的这一个现有 chat，由该 chat 自行分派，不再按会话新开 chat。默认关闭，不能与 `orcaChat` 或 `orcaChatPerConversation` 同时配置。
+
+- 每批消息用 `orca orchestration send --chat <UUID> --type handoff` 投递。标题、正文和末尾的不用回复说明与按会话分 chat 相同：群消息为「群名 · 话题标题或 MR 号」，私聊为「私聊 · 对方姓名」，文档评论为「文档标题 · 文档评论」。群里点名、话题跟帖（`bot_topic_reply`）、私聊和文档评论（`bot_doc_comment`）都按此投递。
+- 投递前读取 bot 的会话列表。这个 chat 已关闭时，直接不带 `--chat` 投到 Home。Orca 拒收时，换一个新的 request ID 改投 Home。两种情况都不新开 chat，并在日志里记一行。
+- 回应中断或进程重启时，按原 request ID 重放核实，不改投 Home，避免同一批消息投递两次。
+- 这个 chat 已关闭时，`doctor` 的 Orca bot 路由检查会报错并注明投递将改投 Home。
+- `test-delivery` 和登录失效提醒仍发往 Home。
+
 ### 跟进机器人参与过的话题
 
 在 lark-bot 来源上设置 `"followTopics": true`，并在路由的 `types` 里加入 `bot_topic_reply`（未写 `types` 的路由接收全部类型）。之后，机器人参与过的话题里，没有 @ 它的跟帖也会转给它。默认关闭。

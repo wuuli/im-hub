@@ -283,6 +283,7 @@ async function main(argv, signal) {
       const waker = orcaSendWaker({
         entry: findOrcaEntry(config.orcaEntry), target: route.orca, readMessages: lark.readDeliveryMessages, readComment,
         signal: runSignal, timeout: config.postTimeoutMs, log,
+        ...(route.orca.inbox && { readChat: lark.chatInfo }),
         ...(route.orca.perConversation && { readChat: lark.chatInfo, conversations: {
           get: (key) => state.orcaConversationChat(route.name, key),
           set: (key, chatId, expected) => state.setOrcaConversationChat(route.name, key, chatId, expected, Date.now())
