@@ -125,6 +125,7 @@ im-hub sends show <发送编号>
     "enabled": false,
     "trigger": "owner",
     "transport": "web",
+    "notifyRoute": "default",
     "bots": [{ "bot": "bot:<名称>", "chats": ["oc_..."], "actions": ["reply", "mention-bot"], "perHour": 5 }],
     "limits": { "perMinute": 2, "perHour": 20, "perChatPerHour": 10, "maxChars": 2000 },
     "keepTextDays": 90
@@ -140,7 +141,7 @@ im-hub sends show <发送编号>
 - **bot 可调用（`trigger: "bots"`）**：
   - 只有 `bots` 白名单里的 Orca bot 能直接发送。调用方身份用现有订阅功能的 `identify` 判定。
   - 每个 bot 单独限定：能发哪些群、授权动作、每小时条数。
-  - 每次发送后，向本人的提醒路由推一条 Orca 抄送，写明发到哪、摘要和消息编号。
+  - 每次直接发送成功后，向本人配置的 `notifyRoute` 推一条 Orca 抄送。直投带去向、摘要和消息编号，Webhook 带编号和计数，由接收方按编号读取摘要。抄送失败单独记入审计。
   - 不在白名单里的 bot，调用结果按「只能本人手动触发」处理，生成待确认记录。
   - 允许按需配置多个 bot，分别设置群与动作的组合。动作包括发新消息、回复和提及机器人，提及机器人需同时获准发新消息或回复。
 

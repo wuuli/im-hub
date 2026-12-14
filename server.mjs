@@ -1,6 +1,6 @@
 import { once } from 'node:events'
 import { dataRoot, manifest } from './installation.mjs'
-import { InputError } from './config.mjs'
+import { configure, InputError, readLocalConfig, sendingEnabled } from './config.mjs'
 import { LarkError } from './lark.mjs'
 import { StateError } from './state.mjs'
 import { executeOperation } from './operations.mjs'
@@ -25,16 +25,39 @@ const definitions = [
 export const tools = definitions.map(([name, description, properties, required = []]) => ({
   name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false }
 }))
+const sendTool = {
+  name: 'send', description: '以本人身份请求网页发送。按当前 bot、群和动作授权，其他调用需本人确认。',
+  inputSchema: {
+    type: 'object', additionalProperties: false, required: ['request_key'],
+    properties: {
+      request_key: { ...string, maxLength: 128 }, reply_to: string, chat: string,
+      in_thread: { type: 'boolean' }, text: { ...string, maxLength: 4000 },
+      mention_bot: { type: 'array', minItems: 1, maxItems: 20, items: string },
+      transport: { ...string, enum: ['web'] }
+    }
+  }
+}
+
+export function availableTools(root) {
+  try {
+    const config = configure(readLocalConfig(root) ?? {})
+    if (sendingEnabled(config) && config.send.trigger === 'bots') return [...tools, sendTool]
+  } catch {
+    // Keep diagnostics available when configuration needs repair.
+  }
+  return tools
+}
 
 function valid(value, schema) {
+  if (schema.type === 'boolean') return typeof value === 'boolean'
   if (schema.type === 'string') return typeof value === 'string' && value.length >= 1 && value.length <= schema.maxLength
   if (schema.type === 'integer') return Number.isSafeInteger(value) && value >= schema.minimum
   return Array.isArray(value) && value.length >= schema.minItems && value.length <= schema.maxItems &&
     value.every((item) => valid(item, schema.items))
 }
 
-export function toolArgs(name, args) {
-  const tool = tools.find((item) => item.name === name)
+export function toolArgs(name, args, enabled = tools) {
+  const tool = enabled.find((item) => item.name === name)
   if (!tool || !args || typeof args !== 'object' || Array.isArray(args)) throw new InputError('工具或参数无效。')
   const { properties, required } = tool.inputSchema
   if (name === 'reconcile' && (Object.hasOwn(args, 'verified') === Object.hasOwn(args, 'closed'))) {
@@ -43,6 +66,13 @@ export function toolArgs(name, args) {
   if (!required.every((key) => Object.hasOwn(args, key)) || !Object.entries(args).every(([key, value]) =>
     Object.hasOwn(properties, key) && valid(value, properties[key]))) throw new InputError('参数与工具定义不符。')
   const argv = [name]
+  if (name === 'send') {
+    for (const key of ['reply_to', 'chat', 'request_key', 'text', 'transport']) {
+      if (args[key] !== undefined) argv.push(`--${key.replace('_', '-')}`, args[key])
+    }
+    if (args.in_thread) argv.push('--in-thread')
+    for (const bot of args.mention_bot ?? []) argv.push('--mention-bot', bot)
+  }
   if (args.target !== undefined) argv.push(String(args.target))
   if (args.ids) argv.push(...args.ids)
   for (const key of ['query', 'until', 'types', 'note', 'bot', 'route', 'verified', 'closed']) if (args[key] !== undefined) argv.push(`--${key}`, args[key])
@@ -52,9 +82,9 @@ export function toolArgs(name, args) {
 
 export async function callTool(name, args, options) {
   const output = []
-  const parsed = toolArgs(name, args)
+  const parsed = toolArgs(name, args, name === 'send' ? availableTools(options.root) : tools)
   try {
-    const code = await executeOperation(parsed, { ...options, print: (line) => output.push(line) })
+    const code = await executeOperation(parsed, { ...options, mcp: true, print: (line) => output.push(line) })
     return { content: [{ type: 'text', text: output.join('\n') }], isError: Boolean(code) }
   } catch (error) {
     const known = error instanceof InputError || error instanceof StateError || error instanceof LarkError
@@ -88,7 +118,7 @@ export async function serve(signal, input = process.stdin, output = process.stdo
     }
     if (method === 'ping') return send({ id, result: {} })
     if (!initialized) return error(id, -32600, 'Initialize first')
-    if (method === 'tools/list') return send({ id, result: { tools } })
+    if (method === 'tools/list') return send({ id, result: { tools: availableTools(dataRoot()) } })
     if (method !== 'tools/call') return error(id, -32601, 'Method not found')
     if (requests.size >= 8 || requests.has(id)) return error(id, -32600, 'Request limit reached')
     const controller = new AbortController()

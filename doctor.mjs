@@ -1,7 +1,7 @@
 import { checkWebhookTarget } from './wakers/webhook/index.mjs'
 import { createLarkSource } from './sources/lark-cli/index.mjs'
 import { connectionCheck } from './sources/lark-bot/index.mjs'
-import { configure, readLocalConfig } from './config.mjs'
+import { configure, readLocalConfig, sendingEnabled } from './config.mjs'
 import { createLark, findLarkEntry, REQUIRED_SCOPES } from './lark.mjs'
 import { describeSubscription } from './subscription-cli.mjs'
 import { subscriptionProblem } from './subscription-orca.mjs'
@@ -23,7 +23,7 @@ export function supportedNode(version) {
   return Boolean(match && Number(match[1]) >= 13)
 }
 
-export async function doctor({ root, signal, backgroundStatus, readLastRound, readBotConnection, readVerification, readSubscriptions, readUnexpectedErrors,
+export async function doctor({ root, signal, backgroundStatus, readLastRound, readBotConnection, readVerification, readSubscriptions, readUnexpectedErrors, readSendAudit,
   platform = process.platform, version = process.version, now = Date.now, resolveEntry = findLarkEntry, makeLark = createLark,
   makeOrcaWaker = orcaSendWaker }) {
   const checks = []
@@ -90,6 +90,20 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
   add('config', 'config.local.json', Boolean(configPresent && config), !config ? '请修正本地 JSON 配置。' :
     !configPresent ? '复制自动化卡片地址后运行 set-webhook --from-clipboard 创建。' : '配置存在且可读。')
   if (config) checks.push(...await checkChannels(config.plugins, { signal, platform, now }))
+  if (config && !config.botSource) {
+    const { enabled, trigger, bots, notifyRoute } = config.send
+    const ready = sendingEnabled(config)
+    const copyReady = config.routes.some((route) => route.name === notifyRoute && !route.error)
+    const ok = !enabled || (ready && (trigger !== 'bots' || copyReady))
+    add('send_policy', '网页发送', ok, `发送${ready ? '开启' : '关闭'}，触发档位 ${trigger}，白名单 ${new Set(bots.map((rule) => rule.bot)).size} 个 bot。` +
+      (ok ? '' : '请核对插件开关和本人抄送路由。'))
+    try {
+      const count = await readSendAudit?.() ?? 0
+      add('send_audit', '发送审计', count === 0, `结果不明 ${count} 条。`, { severity: 'warning', count })
+    } catch {
+      add('send_audit', '发送审计', false, '无法读取发送审计。')
+    }
+  }
 
   if (!config?.routes.length) {
     add('webhook', 'Webhook 路由', false, config ? '请配置至少一条路由。' : '请先修正本地 JSON 配置。')

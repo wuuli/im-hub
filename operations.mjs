@@ -3,8 +3,7 @@ import { connectionCheck } from './sources/lark-bot/index.mjs'
 import { inboxWaker } from './wakers/orca-inbox/index.mjs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
-import { userInfo } from 'node:os'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { configure, InputError, readLocalConfig } from './config.mjs'
 import { doctor, verificationSummary } from './doctor.mjs'
 import { createLark, findLarkEntry, LarkError } from './lark.mjs'
@@ -17,6 +16,7 @@ import { createSubscriptionOrca, subscriptionProblem } from './subscription-orca
 import { openState } from './state.mjs'
 import { acknowledgeUpdate } from './updates.mjs'
 import { markStatus } from './status-reactions.mjs'
+import { executeSend, localActor } from './send.mjs'
 
 const isoTime = (time) => new Date(time).toISOString()
 const receiptText = ({ requestId, messageId }) =>
@@ -117,17 +117,26 @@ async function status(state, config, signal, print, larkClient) {
 
 export async function executeOperation(args, { root, signal, print = console.log,
   larkClient = (config, signal) => createLark({ entry: findLarkEntry(config.entry), profile: config.profile, signal, bot: Boolean(config.botSource) }),
-  orcaClient = (config, signal) => createSubscriptionOrca({ entry: findOrcaEntry(config.orcaEntry), signal }) }) {
+  orcaClient = (config, signal) => createSubscriptionOrca({ entry: findOrcaEntry(config.orcaEntry), signal }),
+  sendOptions, mcp = false }) {
   const { command } = args
   const stateDirectory = join(root, '.bridge')
   const logPath = join(stateDirectory, 'bridge.log')
+  if (command === 'send' || command === 'sends') {
+    const result = await executeSend(args, { ...sendOptions, root, signal, larkClient, orcaClient, mcp })
+    print(JSON.stringify(result))
+    if (command === 'send') {
+      const status = result.recall_status ?? result.status
+      if (status === 'unknown') return 2
+      if (status === 'failed') return 1
+    }
+    return
+  }
   if (command === 'reconcile' || (command === 'status' && args.target)) {
     const state = openState(stateDirectory, command === 'reconcile', false)
     try {
       if (command === 'reconcile') {
-        const user = userInfo()
-        const actor = 'local-' + createHash('sha256').update(JSON.stringify([user.homedir, user.username])).digest('hex').slice(0, 12)
-        const changed = state.resolveFailure(args.route, args.target, args.outcome, actor, args.note, Date.now())
+        const changed = state.resolveFailure(args.route, args.target, args.outcome, localActor(), args.note, Date.now())
         print(changed ? '已逐条登记对账结果。' : '已有相同对账记录。')
       } else {
         const receipt = state?.orcaReceipt(args.route, args.target)
@@ -146,6 +155,7 @@ export async function executeOperation(args, { root, signal, print = console.log
       try { return read(state) } finally { state?.close() }
     }
     const result = await doctor({ root, signal, backgroundStatus,
+      readSendAudit: () => readState((state) => state?.sends.unknownCount() ?? 0),
       readBotConnection: (key = 'botConnection') => readState((state) => state?.get(key)),
       readLastRound: () => readState((state) => state?.get('lastRoundAt')),
       readVerification: (route, now) => readState((state) => state?.verificationCounts(route, now)),

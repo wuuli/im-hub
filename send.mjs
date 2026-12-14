@@ -1,0 +1,249 @@
+import { createHash } from 'node:crypto'
+import { userInfo } from 'node:os'
+import { join } from 'node:path'
+import { configure, InputError, readLocalConfig, sendingEnabled } from './config.mjs'
+import { isChatId, isMessageId, isOpenId, isThreadId } from './lark.mjs'
+import { openState } from './state.mjs'
+import { loadChannels } from './channels.mjs'
+import { confirmOwner, readSendText } from './send-cli.mjs'
+import { createOrcaDelivery } from './orca-delivery.mjs'
+import { findOrcaEntry } from './orca-history.mjs'
+import { createWebhook } from './wakers/webhook/index.mjs'
+import { isAutomationId } from './routes.mjs'
+
+const hash = (value) => createHash('sha256').update(value).digest('hex')
+const readConfig = (root) => configure(readLocalConfig(root) ?? {})
+
+export function localActor() {
+  const user = userInfo()
+  return 'local-' + hash(JSON.stringify([user.homedir, user.username])).slice(0, 12)
+}
+
+function validateText(text, mentions, maxChars) {
+  const normalized = text.normalize('NFKC').replace(/\p{Cf}/gu, '')
+  if (!text.isWellFormed() || [...text].length > maxChars || (!normalized.trim() && !mentions.length) ||
+      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(text) ||
+      /@|<\s*\/?\s*at\b|&lt;\s*at\b/iu.test(normalized)) {
+    throw new InputError('正文为空、过长或含提及标记，请只用 --mention-bot 指定机器人。')
+  }
+}
+
+async function identify(orca, signal) {
+  try {
+    return await orca.identify()
+  } catch {
+    signal.throwIfAborted()
+    return null
+  }
+}
+
+function authorization(policy, caller, chat, action, mentions) {
+  if (!isAutomationId(caller?.id) || policy.trigger !== 'bots') return
+  const rules = policy.bots.filter(({ bot }) => {
+    const selector = bot.slice(4)
+    return isAutomationId(selector) ? selector === caller.id : selector === caller.name
+  })
+  if (!rules.length) return
+  const allowed = rules.some(({ chats, actions }) => chats.includes(chat) && actions.includes(action) &&
+    (!mentions.length || actions.includes('mention-bot')))
+  if (!allowed) throw new InputError('发送白名单未授权该群或动作。')
+  return Math.min(...rules.map(({ perHour }) => perHour))
+}
+
+async function resolveBots(lark, state, identity, chatId, selectors, now, refresh = false) {
+  if (!selectors.length) return []
+  const cacheKey = `chatBots:${identity.ownerId}:${identity.appId}:${chatId}`
+  let cache = state.get(cacheKey)
+  if (refresh || !cache || cache.at > now || now - cache.at >= 3_600_000) {
+    cache = { at: now, members: await lark.chatBots(chatId) }
+    state.set(cacheKey, cache)
+  }
+  const seen = new Set()
+  return selectors.map((selector) => {
+    const matches = cache.members.filter(({ id, name }) => isOpenId(selector) ? id === selector : name === selector)
+    if (matches.length !== 1 || !isOpenId(matches[0].id) || seen.has(matches[0].id)) {
+      throw new InputError('请指定群内唯一且未重复的机器人。')
+    }
+    seen.add(matches[0].id)
+    return matches[0]
+  })
+}
+
+async function destination(lark, parentId, chatId) {
+  if (!parentId) {
+    await lark.checkChat(chatId)
+    return { chatId, threadId: null }
+  }
+  const parent = await lark.messageMetadata(parentId)
+  if (parent?.message_id !== parentId || parent.deleted || !isChatId(parent.chat_id)) {
+    throw new InputError('无法确认父消息及所在群。')
+  }
+  return { chatId: parent.chat_id, threadId: isThreadId(parent.thread_id) ? parent.thread_id : null }
+}
+
+async function verifyIdentity(state, lark, row) {
+  const { ownerId, appId = null } = await lark.auth()
+  const identity = state.get('identity')
+  if (!isOpenId(ownerId) || (identity && (ownerId !== identity.ownerId || appId !== identity.appId)) ||
+      (row && (ownerId !== row.owner_id || appId !== row.app_id))) {
+    throw new InputError('当前飞书身份与发送记录或本地状态不匹配。')
+  }
+  return { ownerId, appId }
+}
+
+function summary(row) {
+  const { send_id, status, transport, chat_id, parent_id, message_id, reason, recall_status, copy_status } = row
+  return { send_id, status, transport, chat_id, parent_id, message_id, reason, recall_status, copy_status,
+    ...(status === 'pending_confirm' && { preview: { text: row.text, bots: row.bots, in_thread: row.in_thread } }) }
+}
+
+function existing(row, fingerprint) {
+  if (row.fingerprint !== fingerprint) throw new InputError('该请求键已用于其他调用方或内容。')
+  return summary(row)
+}
+
+async function preview(row, lark, recall) {
+  const lines = [recall ? '撤回已发送的消息' : '以本人身份发送', `群 ${row.chat_id}`]
+  if (recall) lines.push(`消息 ${row.message_id ?? row.internal_id}`)
+  if (row.parent_id) {
+    lines.push(`回复 ${row.parent_id}${row.in_thread ? '（话题内）' : ''}`)
+    if (!recall) {
+      const [parent] = await lark.readDeliveryMessages([row.parent_id])
+      if (parent?.message_id !== row.parent_id || parent.deleted) throw new InputError('无法预览父消息。')
+      const excerpt = String(parent.content ?? parent.msg_type ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 120)
+      lines.push(`父消息摘要 ${excerpt}`)
+    }
+  }
+  for (const bot of row.bots) lines.push(`@ ${bot.name}（${bot.id}）`)
+  lines.push('', '正文', row.text ?? '（已到期）')
+  return lines.join('\r\n')
+}
+
+function copyRoute(config) {
+  return config.routes.find(({ name, error }) => name === config.send.notifyRoute && !error)
+}
+
+async function copyOwner(row, config, signal) {
+  const route = copyRoute(config)
+  if (!route) return false
+  const payload = { type: 'send_receipt', send_id: row.send_id, chat_id: row.chat_id, parent_id: row.parent_id,
+    message_id: row.message_id, bot_count: row.bots.length, chars: [...row.text].length }
+  if (route.orca) {
+    const client = createOrcaDelivery({ entry: findOrcaEntry(config.orcaEntry), target: route.orca,
+      signal, timeout: config.postTimeoutMs })
+    return (await client.post({ ...payload, excerpt: row.text.slice(0, 100) })).ok
+  }
+  return (await createWebhook(route.webhookUrl, signal, fetch, Date.now, config.postTimeoutMs)(payload)).ok
+}
+
+async function webTransport(config, context) {
+  const { active } = await loadChannels(config.plugins)
+  return active[0]?.plugin.transports?.web(context)
+}
+
+function checkedResult(result) {
+  if (result?.status === 'sent' && typeof result.internalId === 'string' && /^[1-9]\d*$/.test(result.internalId)) {
+    return { status: 'sent', internalId: result.internalId, messageId: isMessageId(result.messageId) ? result.messageId : null }
+  }
+  if (result?.status === 'failed') {
+    const known = ['auth', 'rate', 'breaker', 'mapping', 'rejected', 'protocol', 'identity']
+    return { status: 'failed', reason: known.includes(result.reason) ? result.reason : 'rejected' }
+  }
+  return { status: 'unknown', reason: 'unconfirmed' }
+}
+
+async function checkPending(row, state, lark, identity, policy, now) {
+  validateText(row.text, row.bots, policy.limits.maxChars)
+  const target = await destination(lark, row.parent_id, row.chat_id)
+  const bots = await resolveBots(lark, state, identity, target.chatId, row.bots.map(({ id }) => id), now(), true)
+  if (target.chatId !== row.chat_id || target.threadId !== row.thread_id || JSON.stringify(bots) !== JSON.stringify(row.bots)) {
+    throw new InputError('去向或机器人资料已变化，请重新提交。')
+  }
+}
+
+async function recallMessage(store, row, client, now) {
+  const id = row.send_id
+  store.claimRecall(id)
+  let result
+  try { result = await client.recall(row) } catch { /* Persist an uncertain outcome. */ }
+  store.finishRecall(id, ['recalled', 'failed'].includes(result?.status) ? result.status : 'unknown', now())
+  return summary(store.get(id))
+}
+
+async function deliver(store, row, client, now, copy, config, signal) {
+  const id = row.send_id
+  let result
+  try { result = await client.send(row) } catch { /* No replay after the transport was entered. */ }
+  store.finish(id, checkedResult(result), now())
+  const sent = store.get(id)
+  if (sent.copy_status === 'pending') {
+    let ok = false
+    try { ok = await copy(sent, config, signal) } catch { /* The original send remains final. */ }
+    store.copied(id, ok)
+  }
+  return summary(store.get(id))
+}
+
+export async function executeSend(args, { root, signal, larkClient, orcaClient, now = Date.now,
+  confirm = confirmOwner, transport = webTransport, copy = copyOwner, input = process.stdin, mcp = false }) {
+  const config = readConfig(root)
+  const policy = config.send
+  if (args.command === 'send' && (!sendingEnabled(config) || (mcp && (policy.trigger !== 'bots' || args.action || args.stdin)))) {
+    throw new InputError('请检查网页插件、发送开关和触发档位。')
+  }
+  const state = openState(join(root, '.bridge'), true, false)
+  const store = state.sends
+  try {
+    store.prune(now())
+    if (args.command === 'sends') {
+      if (!args.id) return store.list(args.limit)
+      const detail = store.get(args.id)
+      if (!detail) throw new InputError('找不到该发送编号。')
+      return detail
+    }
+    const lark = larkClient(config, signal)
+    const recall = args.action === 'recall'
+    async function prepare(row) {
+      const client = await transport(config, { root, signal, state, lark })
+      if (typeof client?.[recall ? 'recall' : 'send'] !== 'function') throw new InputError('网页传输暂不可用。')
+      await verifyIdentity(state, lark, row)
+      signal.throwIfAborted()
+      if (JSON.stringify(readConfig(root)) !== JSON.stringify(config)) throw new InputError('配置已变化，请重新确认。')
+      return client
+    }
+    if (args.action) {
+      const row = store.get(args.id)
+      if (!row) throw new InputError('找不到该发送编号。')
+      if (recall && row.status !== 'sent') throw new InputError('只能撤回已发送的消息。')
+      if (recall ? row.recall_status : row.status !== 'pending_confirm') return summary(row)
+      const identity = await verifyIdentity(state, lark, row)
+      if (!recall) await checkPending(row, state, lark, identity, policy, now)
+      if (!await confirm(await preview(row, lark, recall))) return summary(row)
+      const client = await prepare(row)
+      if (recall) return await recallMessage(store, row, client, now)
+      const claimed = store.confirm(args.id, now(), policy.limits)
+      if (!claimed) return summary(store.get(args.id))
+      return await deliver(store, claimed, client, now, copy, config, signal)
+    }
+
+    const text = args.stdin ? await readSendText(input, policy.limits.maxChars) : args.text
+    validateText(text, args.mentions, policy.limits.maxChars)
+    const caller = await identify(orcaClient(config, signal), signal)
+    const actor = caller?.id ?? localActor()
+    const fingerprint = hash(JSON.stringify([actor, args.parentId, args.chatId, args.inThread, args.mentions, text]))
+    const previous = store.find(args.key)
+    if (previous) return existing(previous, fingerprint)
+    const identity = await verifyIdentity(state, lark)
+    const target = await destination(lark, args.parentId, args.chatId)
+    const botLimit = authorization(policy, caller, target.chatId, args.parentId ? 'reply' : 'send', args.mentions)
+    if (botLimit && !copyRoute(config)) throw new InputError('请配置本人接收发送抄送的 send.notifyRoute。')
+    const bots = await resolveBots(lark, state, identity, target.chatId, args.mentions, now())
+    const client = botLimit && await prepare({ owner_id: identity.ownerId, app_id: identity.appId })
+    const { row, claimed } = store.create({ ...args, ...identity, ...target, actor, fingerprint, bots, text,
+      trigger: botLimit ? 'bots' : 'owner', textHash: hash(text) }, now(), policy.limits, botLimit)
+    if (!claimed) return existing(row, fingerprint)
+    return await deliver(store, claimed, client, now, copy, config, signal)
+  } finally {
+    state.close()
+  }
+}

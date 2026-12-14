@@ -4,6 +4,15 @@
   "plugins": [
     { "name": "web", "enabled": false, "options": { "receive": false, "send": false } }
   ],
+  "send": {
+    "enabled": false,
+    "trigger": "owner",
+    "transport": "web",
+    "notifyRoute": "default",
+    "bots": [],
+    "limits": { "perMinute": 2, "perHour": 20, "perChatPerHour": 10, "maxChars": 2000 },
+    "keepTextDays": 90
+  },
   "watchChats": [],
   "intervalSeconds": 60,
   "postTimeoutSeconds": 20,

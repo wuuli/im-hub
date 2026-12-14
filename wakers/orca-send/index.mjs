@@ -419,6 +419,10 @@ export function createOrcaDelivery({ entry, target, readMessages, readComment, s
       if (!sessionId) return unsent('未找到目标 Orca 会话。')
       let text
       if (payload.type === 'delivery_test') text = `${source}\n\n${testLabel}。`
+      else if (payload.type === 'send_receipt') {
+        text = `${source}\n\n已发送至 ${payload.chat_id}，发送编号 ${payload.send_id}，` +
+          `消息编号 ${payload.message_id ?? '待回填'}，提及 ${payload.bot_count} 个机器人。\n${payload.excerpt}`
+      }
       else if (payload.type === 'login_expired') text = `${source}\n\n飞书用户登录自 ${payload.time} 起失效，请检查原有用户授权。`
       else if (CHANNEL_EVENTS.includes(payload.type)) {
         const problem = payload.type === 'channel_login_expired' ? '登录失效' : '已降级'

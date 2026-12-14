@@ -10,7 +10,7 @@ const connectorHosts = new Set(['connector.orca.dev', 'connector.onorca.dev', 'h
 export const isRouteName = (value) => typeof value === 'string' && /^[a-z0-9-]+$/.test(value)
 export const isAutomationId = (value) => typeof value === 'string' &&
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
-const isOrcaBot = (value) => typeof value === 'string' && /^bot:[\p{L}\p{N}_. -]{1,128}$/u.test(value) &&
+export const isOrcaBot = (value) => typeof value === 'string' && /^bot:[\p{L}\p{N}_. -]{1,128}$/u.test(value) &&
   value === value.trim()
 
 export function parseWebhook(address) {

@@ -17,6 +17,7 @@ import { parseSubscriptionArgs, subscriptionUsage } from './subscription-cli.mjs
 import { createSubscriptionOrca, wakeSubscriptions } from './subscription-orca.mjs'
 import { markUsage, parseMarkArgs } from './status-reactions.mjs'
 import { createPollWake, loadChannels, runChannel } from './channels.mjs'
+import { parseSendArgs, sendUsage } from './send-cli.mjs'
 
 const isoTime = (time) => new Date(time).toISOString()
 import { StateError } from './state.mjs'
@@ -38,10 +39,12 @@ const usage = `用法：
   node cli.mjs status <完整消息编号> --route 名称
   node cli.mjs add-chat <群编号或定位链接> [--route 名称]
   node cli.mjs remove-chat <群编号或定位链接>
-  node cli.mjs find-chat --query <关键词> | read <消息编号...> | context <群或话题编号> | ack-update${markUsage}${subscriptionUsage}`
+  node cli.mjs find-chat --query <关键词> | read <消息编号...> | context <群或话题编号> | ack-update${markUsage}${subscriptionUsage}${sendUsage}`
 export const operationNames = ['wake', 'sub', 'unsub', 'subs', 'inbox', 'read', 'context', 'doctor', 'status', 'find-chat', 'ack-update', 'reconcile']
 
 export function readArgs(args) {
+  const send = parseSendArgs(args)
+  if (send) return send
   if (args.length === 3 && args[0] === 'test-delivery' && args[1] === '--route' && isRouteName(args[2])) {
     return { command: args[0], route: args[2] }
   }
@@ -169,7 +172,7 @@ async function main(argv, signal) {
     return
   }
   // test-delivery and mark write outside the hub, so they stay CLI-only and are not MCP tools.
-  if (command === 'test-delivery' || command === 'mark' || operationNames.includes(command)) {
+  if (['test-delivery', 'mark', 'send', 'sends'].includes(command) || operationNames.includes(command)) {
     process.exitCode = await executeOperation(args, { root, signal }) ?? 0
     return
   }
@@ -330,8 +333,13 @@ async function main(argv, signal) {
     async function poll() {
       const intervalMs = source ? heartbeatMs : config.intervalSeconds * 1000
       let consecutive = 0
+      let pruneAt = 0
       while (!runSignal.aborted) {
         const started = Date.now()
+        if (writable && !source && started >= pruneAt) {
+          state.sends.prune(started)
+          pruneAt = started + 3_600_000
+        }
         let loginExpired = false
         try {
           if (source) source.heartbeat()
