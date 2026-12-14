@@ -435,6 +435,8 @@ Mac 上的 bot 请把群或话题的链接或 ID、消息类型、到期时间�
 
 ## 开发者
 
+网页插件的协议格式与命令号表由本仓库所有者决定引入，固定取自 [lark-twin 17762c927597a4108df39f3565c4861a361d4652](https://github.com/deadwood1998/lark-twin/tree/17762c927597a4108df39f3565c4861a361d4652/larkx/protocol/proto)，该上游提交没有许可证文件。`channels/web/protocol/` 保留去除样例注释的 `proto.proto`、带出处头的命令表和从同版完整协议描述中选出的运行时字段。
+
 在源码根目录运行 `npm test` 执行全量测试，运行 `npm pack --dry-run` 检查打包文件。源码无需安装依赖，可用 `node cli.mjs` 代替 `im-hub`，也可用 `node mcp.mjs` 和 `node daemon.mjs` 直接运行对应入口。
 
 ## 下一步
