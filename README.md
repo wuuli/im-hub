@@ -70,7 +70,7 @@ Bot 会安装和配置小桥。点完 **Copy URL**，回复「已复制」即可
 
 群聊或群话题消息只有在提及列表包含 当前用户的 open ID 时才会投递，本人发的消息也按此规则处理。只提及 `@所有人` 的消息、当前用户发出的私聊、机器人消息和已删除消息都会跳过。
 
-小桥对飞书仅做只读搜索，不发送消息、评论或表情，也不改飞书登录、应用权限。唯一例外是机器人来源上默认关闭的[收到表情](#收到时加表情)。程序可以手动运行，也可以随 Windows 用户登录在后台启动。小桥不开监听端口。文档评论在第二期处理。
+小桥对飞书仅做只读搜索，不发送消息、评论或表情，也不改飞书登录、应用权限。唯一例外是机器人来源的表情：默认关闭的[收到表情](#收到时加表情)，以及 bot 主动调用的[处理状态表情](#标记处理状态)。程序可以手动运行，也可以随 Windows 用户登录在后台启动。小桥不开监听端口。文档评论在第二期处理。
 
 ## 配置
 
@@ -213,6 +213,42 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 - 加表情失败时只在日志里记一行，含类型和消息编号，不含消息内容。不重试，也不影响投递。
 - 调用 `lark-cli im reactions create --as bot`，需要应用为机器人身份开通 `im:message.reactions:write_only` 或 `im:message` 之一。
 
+### 标记处理状态
+
+收件的 bot 可以用 `mark` 命令，以本实例机器人的身份在原消息上标「处理中」和「完成」。收到时自动加的表情照旧，两者共用同一个处理中表情。
+
+```powershell
+$env:IM_HUB_HOME = Join-Path $env:LOCALAPPDATA 'im-hub-example-bot'
+im-hub mark doing --message om_xxx
+im-hub mark done --message om_xxx,om_yyy
+im-hub mark done --thread omt_xxx
+im-hub mark done --thread om_xxx --dry-run
+```
+
+- 用 `IM_HUB_HOME` 选实例。命令读取该实例 `config.local.json` 里的 lark-bot 来源，用其中的 profile 以机器人身份读写表情，不读写状态库，后台任务运行时也能用。非 lark-bot 实例会拒绝执行。没有全局安装时，用 `node <实例目录>\node_modules\@wuuli\im-hub\cli.mjs mark …` 调用；入口会加载该实例当前启用的版本，所以实例要先更新到带 `mark` 的版本。
+- `doing`：在 `--message` 指定的消息上加处理中表情。本应用已经加过就不再加。
+- `done --message`：先加完成表情，再撤下本应用加的处理中表情。消息上没有处理中表情时也会加完成表情。
+- `done --thread`：传话题编号，或话题里任一条消息的编号。小桥读出整个话题，找出所有带本应用处理中表情的消息，逐条换成完成表情，例如同一件事在话题里被 @ 了两次，两条都会换。没有本应用处理中表情的消息不动。不在话题里的普通回复，只处理它本身和它回复的根消息。单个话题最多检查 500 条。
+- 只动本应用自己加的表情。用户或其他应用加的同类表情一律不碰。
+- 处理中表情取 `ackReaction` 的类型，未设置或设为布尔值时是 `OnIt`。完成表情由 lark-bot 来源的 `doneReaction` 设置，默认 `DONE`，不能和处理中表情相同。
+- 重复执行不报错，也不重复加表情。`--message` 可用逗号连接 1 至 20 个消息编号。`--dry-run` 只读，列出将要做的改动。
+- 标准输出是一个 JSON 对象。`ok` 为 `true` 时退出码为 0，否则为 1。`messages` 每项包含 `message_id`、`ok`、`result`（`changed`、`unchanged`、`would_change` 或 `failed`）、实际或计划的 `added` 与 `removed` 表情类型，失败时另有 `reason` 和飞书错误码 `code`。话题模式另有 `thread` 和已检查条数 `scanned`。读不到话题、或无法确认应用身份时，`error.reason` 写明原因，不改任何表情。参数或配置有误时不输出 JSON，标准错误输出写明用法或原因，退出码为 1。
+
+```json
+{
+  "ok": true, "action": "done", "dryRun": false,
+  "reactions": { "doing": "OnIt", "done": "DONE" },
+  "messages": [
+    { "message_id": "om_xxx", "ok": true, "result": "changed", "added": ["DONE"], "removed": ["OnIt"] },
+    { "message_id": "om_yyy", "ok": true, "result": "changed", "added": ["DONE"], "removed": ["OnIt"] }
+  ],
+  "thread": "omt_xxx", "scanned": 6
+}
+```
+
+- 机器人不在消息所在的群里、或者缺少权限时，对应消息或整个话题报告失败和原因。小桥不会为了读取而拉机器人进群。加、撤表情需要 `im:message.reactions:write_only` 或 `im:message`；读表情需要 `im:message.reactions:read` 或 `im:message:readonly`；读话题消息需要机器人在群里，并能读取群消息。
+- 读话题时先用 `im reactions batch_query` 按每批 20 条查找，某一批查询失败时改为逐条读取。
+
 ### 接收云文档评论
 
 在 lark-bot 来源上设置 `"docComments": true`，并在路由的 `types` 里加入 `bot_doc_comment`。之后，云文档（docx、doc、sheet、wiki 等）里 @ 机器人的评论和回复会转给它。默认关闭。
@@ -312,6 +348,7 @@ Mac 上的 bot 请把群或话题的链接或 ID、消息类型、到期时间�
 | `im-hub run` | 前台循环，Ctrl+C 停止。未配置投递路由时在内存中推进预览游标。 |
 | `im-hub status` | 查看后台任务、最后一轮、游标、登录、监听群数、跟踪话题数，以及各路由的配置和投递状态。 |
 | `im-hub doctor [--json]` | 只读检查 Node、飞书登录和权限、配置、路由格式、待核实和补投状态、监听群、后台任务、看门狗、最近一轮，以及日志里最近 24 小时的意外错误次数。超时未结投递或近期意外错误会发出警告并返回退出码 1。 |
+| `im-hub mark doing\|done …` | lark-bot 实例在原消息上标处理中或完成，输出 JSON。见[标记处理状态](#标记处理状态)。 |
 | `im-hub find-chat --query "<群名关键词>"` | 用 `im:chat:read` 搜索可见的群，显示候选群编号、名称和人数。 |
 | `im-hub add-chat <群编号或定位链接> [--route <名称>]` | 验证能读到群后加入 `watchChats`，也可加入指定路由的群筛选。 |
 | `im-hub remove-chat <群编号或定位链接>` | 从 `watchChats` 和路由群筛选移除对应群。 |

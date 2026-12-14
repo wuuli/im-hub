@@ -11,6 +11,9 @@ export const DEFAULT_BATCH = { quietMs: 75_000, maxWaitMs: 90_000, maxMessages: 
 export const DEFAULT_POST_TIMEOUT_MS = 20_000
 // Feishu's "On it" reaction: the bot has the message and is working on it.
 export const DEFAULT_ACK_REACTION = 'OnIt'
+// The reaction `mark done` leaves once the bot has finished with a message.
+export const DEFAULT_DONE_REACTION = 'DONE'
+const isEmojiType = (value) => typeof value === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(value)
 
 export function readLocalConfig(root) {
   return readConfigFile(join(root, 'config.local.json'), 'config.local.json', true)
@@ -36,7 +39,7 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
     const source = Array.isArray(config.sources) && config.sources.length === 1 && config.sources[0]
     const bot = source?.type === 'lark-bot'
     const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect', 'followTopics', 'ackReaction',
-      'docComments'] : ['id', 'type', 'profile']
+      'doneReaction', 'docComments'] : ['id', 'type', 'profile']
     if (!source || source.id !== 'feishu' || (!bot && source.type !== 'lark-cli') ||
         Object.keys(source).some((key) => !keys.includes(key)) ||
         (source.profile !== undefined && typeof source.profile !== 'string') ||
@@ -57,15 +60,20 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
         throw new InputError('followTopics 必须是布尔值。')
       }
       const reaction = source.ackReaction
-      if (reaction !== undefined && typeof reaction !== 'boolean' &&
-          !(typeof reaction === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(reaction))) {
+      if (reaction !== undefined && typeof reaction !== 'boolean' && !isEmojiType(reaction)) {
         throw new InputError('ackReaction 必须是布尔值或飞书表情类型（emoji_type）。')
+      }
+      const doingReaction = typeof reaction === 'string' ? reaction : DEFAULT_ACK_REACTION
+      const doneReaction = source.doneReaction ?? DEFAULT_DONE_REACTION
+      if (!isEmojiType(doneReaction) || doneReaction === doingReaction) {
+        throw new InputError('doneReaction 必须是飞书表情类型（emoji_type），且不能与处理中表情相同。')
       }
       if (source.docComments !== undefined && typeof source.docComments !== 'boolean') {
         throw new InputError('docComments 必须是布尔值。')
       }
       if (config.watchChats?.length) throw new InputError('lark-bot 不支持 watchChats，请用 allowedChats 限定群聊。')
-      botSource = { ...source, ackReaction: reaction === true ? DEFAULT_ACK_REACTION : reaction || undefined }
+      botSource = { ...source, ackReaction: reaction === true ? DEFAULT_ACK_REACTION : reaction || undefined,
+        doingReaction, doneReaction }
       override = undefined
     }
     config = { ...config, larkProfile: source.profile ?? config.larkProfile }
