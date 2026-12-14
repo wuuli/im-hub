@@ -6,6 +6,7 @@ import { hubMessage } from '../../message.mjs'
 import { commentMessage, COMMENT_EVENT_KEY, COMMENT_FIELDS } from './comments.mjs'
 import { cardMessage, CARD_EVENT_KEY, CARD_FIELDS } from './cards.mjs'
 import { createRecovery } from './recovery.mjs'
+import { createWatchdog } from './watchdog.mjs'
 
 const eventKey = 'im.message.receive_v1'
 const fields = '{type,message_id,chat_id,chat_type,create_time,sender_id,sender_type,thread_id,root_id,mentions:[(.mentions // [])[] | {id}]}'
@@ -61,26 +62,37 @@ export function connectionCheck(record, profile, now) {
   const pollError = record.pollError ?? null
   const problem = pollError === 'permissions' ? '历史读取权限不足。' : pollError ? '历史读取不完整。' : ''
   const identity = record.identityFailures ? '机器人身份待复核。' : ''
-  return { status, mode, lastStreamAt, lastPollAt, pollError, ok: mode === 'stream',
-    next: `${next}当前${modes[mode]}。长连接最近成功 ${lastStreamAt ?? '暂无'}，轮询最近成功 ${lastPollAt ?? '暂无'}。${identity}${problem}` }
+  const lastRecheckAt = format(record.lastRecheckAt)
+  const recheckError = record.recheckError ?? null
+  const recheck = recheckError ? '定期回查不完整。' : `定期回查最近成功 ${lastRecheckAt ?? '暂无'}。`
+  const probe = record.probe
+  const warnings = probe?.problems.map(({ key, reason, failures }) => `${key} ${reason}（连续 ${failures} 次）。`) ?? []
+  const restart = probe?.lastRestart
+  const last = restart ? `上次重拉 ${format(restart.at)} ${restart.key}（${restart.reason}）。` : ''
+  return { status, mode, lastStreamAt, lastPollAt, pollError, lastRecheckAt, recheckError, probe,
+    ok: mode === 'stream' && !recheckError && !warnings.length,
+    next: `${next}当前${modes[mode]}。长连接最近成功 ${lastStreamAt ?? '暂无'}，轮询最近成功 ${lastPollAt ?? '暂无'}。` +
+      `${identity}${problem}${recheck}${warnings.join('')}${last}` }
 }
 
 // One lark-cli consumer per event key; all of them share the profile's single event bus connection.
-export function consume({ entry, profile, eventKey, fields, signal, spawn, ready, receive, log, connection, dropped }) {
+export function consume({ entry, profile, eventKey, fields, signal, spawn, ready, receive, log, connection, dropped, watchdog }) {
   signal.throwIfAborted()
   const child = spawn(entry, ['--profile', profile, 'event', 'consume', eventKey, '--as', 'bot', '--jq', fields], 'pipe')
   return new Promise((resolve, reject) => {
     let output
     let failure
     let timer
+    let registration
     let stopping = false
     function stop(error) {
       if (stopping) return
       stopping = true
+      registration?.close()
       failure = error
       clearTimeout(timer)
       child.stdin.end()
-      timer = setTimeout(() => terminate(child), 5000)
+      timer = setTimeout(() => terminate(child, { consumer: true }), 5000)
     }
     const abort = () => stop()
     signal.addEventListener('abort', abort, { once: true })
@@ -94,16 +106,22 @@ export function consume({ entry, profile, eventKey, fields, signal, spawn, ready
         if (source) connection?.(source[1])
         if (/\bWARN\b/.test(line)) {
           log('机器人消费进程报告警告，请检查是否漏收事件。')
-          if (/drop|skipping|skipped/i.test(line)) dropped?.()
+          if (/drop|skipping|skipped|Process error|JQ error/i.test(line)) {
+            // A discarded event also explains one missing stdout line in the bus counters.
+            if (!line.includes('dropped by bus backpressure')) registration?.line()
+            dropped?.()
+          }
         }
         if (output || line !== `[event] ready event_key=${eventKey}`) return
         clearTimeout(timer)
         ready()
+        registration = watchdog?.register(eventKey, child, abort)
         output = createInterface({ input: child.stdout, crlfDelay: Infinity })
         output.on('error', abort)
         output.on('close', abort)
         output.on('line', (text) => {
           if (stopping) return
+          registration?.line()
           try {
             let input
             try { input = JSON.parse(text) } catch {
@@ -118,6 +136,7 @@ export function consume({ entry, profile, eventKey, fields, signal, spawn, ready
     diagnostics.on('error', abort)
     child.once('close', (code) => {
       stopping = true
+      registration?.close()
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
       diagnostics.close()
@@ -128,7 +147,7 @@ export function consume({ entry, profile, eventKey, fields, signal, spawn, ready
   })
 }
 
-function secondaryListener({ consume, entry, profile, state, signal, spawn, log, pause, now,
+function secondaryListener({ consume, entry, profile, state, signal, spawn, log, pause, now, watchdog,
   key, label, eventKey, fields, map }) {
   let status
   let retryMs = 1000
@@ -147,7 +166,7 @@ function secondaryListener({ consume, entry, profile, state, signal, spawn, log,
       while (!signal.aborted) {
         mark('connecting')
         let readyAt
-        const code = await consume({ entry, profile, eventKey, fields, signal, spawn, log,
+        const code = await consume({ entry, profile, eventKey, fields, signal, spawn, log, watchdog,
           ready() {
             readyAt = now()
             mark('ready')
@@ -175,6 +194,9 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
   const halt = new AbortController()
   const signal = AbortSignal.any([outer, halt.signal])
   const recovery = createRecovery({ state, config, lark, signal, now, log })
+  const previous = state.get('botConnection')
+  const watchdog = lark.eventStatus && createWatchdog({ lark, signal, log, now, report: recovery.reportProbe,
+    previous: previous?.profile === profile ? previous.probe : undefined })
   const { mark } = recovery
   let auth
   let retryMs = 1000
@@ -256,19 +278,20 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
       log(`未能给 ${message.kind} ${message.id} 添加收到表情（${reason}），不影响投递。`)
     })
   }
-  function receive(input, admit, history = false) {
+  function receive(input, admit, history) {
     if (!config.allowedChats && input?.type === eventKey && input.chat_type === 'group' && isChatId(input.chat_id)) {
       recovery.groups.add(input.chat_id)
     }
     const message = botMessage(input, auth, config)
     if (message) {
+      if (history && state.has(message.id)) return
       if (message.kind === 'bot_direct_message') recovery.remember(input.chat_id)
       if (config.followTopics && message.kind === 'bot_mentioned') {
         state.followTopics([...replyTopics(input), input.message_id], now())
       }
       // admit returns only the messages it queued for the first time.
       const admitted = admit([message])
-      if (config.ackReaction) for (const fresh of admitted) acknowledge(fresh)
+      if (config.ackReaction && (!history || history === 'fallback')) for (const fresh of admitted) acknowledge(fresh)
       return
     }
     const reply = !history && config.followTopics && topicReply(input, auth, config)
@@ -283,7 +306,7 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
       let readyAt
       let disconnected = false
       mark('connecting')
-      const code = await consume({ entry, profile, eventKey, fields, signal, spawn, log,
+      const code = await consume({ entry, profile, eventKey, fields, signal, spawn, log, watchdog,
         connection(value) {
           disconnected = value !== 'connected'
           if (readyAt !== undefined) mark(disconnected ? 'retrying' : 'ready')
@@ -311,7 +334,7 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
       needsIdentity = true
     }
   }
-  const shared = { consume, entry, profile, state, signal, spawn, log, pause, now }
+  const shared = { consume, entry, profile, state, signal, spawn, log, pause, now, watchdog }
   const extra = []
   if (config.docComments) extra.push(secondaryListener({ ...shared, key: 'botCommentConnection', label: '文档评论',
     eventKey: COMMENT_EVENT_KEY, fields: COMMENT_FIELDS, map: (input) => commentMessage(input, auth) }))
@@ -324,7 +347,7 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
       while (!signal.aborted) {
         await timers.setTimeout(heartbeatMs, undefined, { signal })
         if (needsIdentity) await refreshIdentity()
-        await recovery.tick((input) => receive(input, admit, true))
+        await recovery.tick((input, mode) => receive(input, admit, mode))
       }
     } catch (error) {
       if (!signal.aborted) throw error
@@ -335,6 +358,7 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
     const ready = new Promise((resolve) => { opened = resolve })
     const tasks = [listenMessages(admit, opened).finally(opened), recover(admit),
       ...extra.map((listener) => listener.listen(admit, ready))]
+    if (watchdog) tasks.push(watchdog.run())
     try {
       await Promise.all(tasks)
     } finally {

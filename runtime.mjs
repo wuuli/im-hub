@@ -31,6 +31,7 @@ const maxUnexpectedRounds = 5
 class PollFailureLimitError extends Error {}
 const usage = `用法：
   node cli.mjs --once [--dry-run [--since 时间]] | run | status | doctor [--json]
+  node cli.mjs backfill --from 起始时间 --to 结束时间
   node cli.mjs web login | web logout | web reset
   node cli.mjs set-webhook --from-clipboard [--clear-clipboard] [--automation-id UUID] [--route 名称 [--types 类型,...] [--chats 群编号,...]]
   node cli.mjs set-automation --route 名称 --automation-id UUID
@@ -44,6 +45,21 @@ const usage = `用法：
 export const operationNames = ['wake', 'sub', 'unsub', 'subs', 'inbox', 'read', 'context', 'doctor', 'status', 'find-chat', 'ack-update', 'reconcile']
 
 export function readArgs(args) {
+  if (args[0] === 'backfill') {
+    const parseTime = (value) => {
+      const match = /^(\d{4}-\d\d-\d\d)T\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.exec(value)
+      const time = Date.parse(value)
+      if (!match || !Number.isFinite(time) || time < 0 || new Date(match[1]).toISOString().slice(0, 10) !== match[1]) {
+        throw new InputError('回补需要带时区的 ISO 8601 时间。')
+      }
+      return time
+    }
+    if (args.length !== 5 || args[1] !== '--from' || args[3] !== '--to') throw new InputError(usage)
+    const start = parseTime(args[2])
+    const end = parseTime(args[4])
+    if (start >= end || end > Date.now()) throw new InputError('回补起点须早于终点，终点须为当前或以往时间。')
+    return { command: 'backfill', start, end }
+  }
   if (args.length === 2 && args[0] === 'web' && ['login', 'logout', 'reset'].includes(args[1])) {
     return { command: 'web', action: args[1] }
   }
@@ -192,6 +208,19 @@ async function main(argv, signal) {
   const localState = await import('./state.mjs')
   const { lockRunner, lockConfiguration, openState } = localState
   const lockConfig = () => lockConfiguration(stateDirectory)
+  if (command === 'backfill') {
+    const config = configure(readLocalConfig(root) ?? {})
+    validateRoutes(config.routes)
+    if (!config.botSource || !config.routes.length) throw new InputError('回补需要 lark-bot 来源和投递路由。')
+    const state = openState(stateDirectory, true, false)
+    try {
+      state.queueBotBackfill(config.profile, args.start, args.end)
+      console.log(`已登记回补 ${isoTime(args.start)} 至 ${isoTime(args.end)}，由运行中的机器人执行。用 status 查看结果。`)
+    } finally {
+      state.close()
+    }
+    return
+  }
   if (command === 'set-webhook') {
     const { message, exitCode } = setWebhook({ root, lockConfig, ...args })
     console.log(message)

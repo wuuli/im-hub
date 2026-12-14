@@ -63,6 +63,11 @@ async function status(state, config, signal, print, larkClient) {
   const now = Date.now()
   if (config.botSource) {
     print(`后台任务 ${backgroundStatus().state}，机器人消息连接 ${connectionCheck(state?.get('botConnection'), config.profile, now).next}`)
+    const backfill = state?.get('botBackfill')
+    if (backfill?.profile === config.profile) {
+      const labels = { pending: '等待或执行中', complete: '已完成', failed: '读取不完整，可重复提交同一时间段' }
+      print(`手动回补 ${isoTime(backfill.start)} 至 ${isoTime(backfill.end)}，${labels[backfill.status]}`)
+    }
     if (config.botSource.docComments) {
       print(`文档评论连接 ${connectionCheck(state?.get('botCommentConnection'), config.profile, now).next}`)
     }
