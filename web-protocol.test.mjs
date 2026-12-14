@@ -11,37 +11,9 @@ import { openState } from './state.mjs'
 import { connectOnce, createFrames, listen } from './channels/web/connection.mjs'
 import { createGateway, trafficGuard, unpack } from './channels/web/gateway.mjs'
 import { createCodec } from './channels/web/protobuf.mjs'
-import { requests, validateSchema } from './channels/web/schema.mjs'
-import { extractSchema } from './scripts/extract-web-schema.mjs'
+import { readSchema, requests, validateSchema } from './channels/web/schema.mjs'
 
-// Artificial registry for round trips. Only the envelope field numbers and known
-// command numbers have protocol significance. Never install these as a snapshot.
-function registry() {
-  const message = (properties) => ({ fields: Object.fromEntries(Object.entries(properties).map(([key, type], index) =>
-    [key, { id: index + 1, ...(typeof type === 'string' ? { type } : type) }])) })
-  const many = (type) => ({ type, rule: 'repeated' })
-  const types = {
-    Frame: message({ seqid: 'uint64', logid: 'uint64', service: 'int32', method: 'int32', headers: many('Header'),
-      payloadEncoding: 'string', payloadType: 'string', payload: 'bytes' }),
-    Header: message({ key: 'string', value: 'string' }),
-    TextProperty: message({ content: 'string' }),
-    AtProperty: message({ content: 'string', userId: 'string' }),
-    Packet: message({ sid: 'string', payloadType: 'int32', cmd: 'int32', status: 'int32', payload: 'bytes', cid: 'string' }),
-    PushMessagesRequest: message({ flag: 'bool' }),
-    Batch: message({ messageIds: many('string') }),
-    FixtureResponse: message({ packets: { keyType: 'string', type: 'Packet' }, flag: 'bool' }),
-    UnusedRequest: message({ privateField: 'string' })
-  }
-  const commands = { 134: { push: 'Batch' }, 6: { push: 'PushMessagesRequest' } }
-  for (const [index, [operation, request]] of Object.entries(requests).entries()) {
-    const id = { send: 5, search: 11021 }[operation] ?? (700 + index)
-    types[request] = message({ messageIds: many('string'), sids: many('string') })
-    commands[id] = { request, response: 'FixtureResponse' }
-  }
-  return { nested: { fixture: { nested: types } }, commands }
-}
-const source = (data) => `globalThis.neverExecute();register(JSON.parse(${JSON.stringify(JSON.stringify(data))}))`
-const schema = extractSchema([source(registry())])
+const schema = readSchema()
 const codec = createCodec(schema)
 const { Packet, Frame, BatchCopy, PushMessagesRequest } = schema.names
 const credentials = { savedAt: 1, deviceId: 'fixture', appKey: 'fixture', appId: '1', cookies: {}, csrf: 'fixture' }
@@ -57,20 +29,19 @@ function fixture(t) {
   return { store, credentials, controller, signal, guard, schema }
 }
 
-test('static extraction uses only registered request families and rejects conflicts or incomplete input', () => {
-  assert.equal(schema.types['fixture.UnusedRequest'], undefined)
-  assert.equal(schema.sources[0].length, 64)
+test('the pinned snapshot selects only the eight approved IM commands, including ambiguous command numbers', () => {
+  assert.equal(schema.date, '2026-11-03')
   assert.deepEqual(Object.keys(schema.commands), Object.keys(requests))
-  assert.deepEqual(extractSchema([`module({nested:${JSON.stringify(registry().nested)},commands:${JSON.stringify(registry().commands)}})`]).commands, schema.commands)
-  const changed = registry()
-  changed.commands[13] = changed.commands[5]
-  delete changed.commands[5]
-  assert.throws(() => extractSchema([source(changed)]))
-  delete changed.commands[13]
-  assert.throws(() => extractSchema([source(changed)]), /missing command/)
-  changed.nested.fixture.nested.Packet.fields.cmd.id = 17
-  assert.throws(() => extractSchema([source(registry()), source(changed)]), /conflicting/)
+  assert.deepEqual(Object.values(schema.commands).map(({ id }) => id), [12001, 8, 43, 64, 46, 11021, 5, 9])
+  assert.equal(schema.commands.recall.request, 'messages.DeleteMessageRequest')
+  assert.equal(schema.enums['entities.RichTextElement.Tag'].AT, 5)
+  assert.equal(schema.types[requests.send].atUserIdList.id, 14)
+  const changed = structuredClone(schema)
+  changed.commands.bySid.id = 13
+  assert.throws(() => validateSchema(changed), /protocol/)
   assert.throws(() => validateSchema({ ...schema, commands: {} }), /protocol/)
+  assert.equal(codec.encode(requests.byPosition, { chatId: '1', positions: [42] }).toString('hex'), '0a0131102a')
+  assert.deepEqual(codec.decode(BatchCopy, Buffer.from('0a03019601', 'hex')), { messageIds: ['1', '150'] })
 })
 
 test('wire encoding preserves large IDs, packed numbers, signed fields, maps and unknown extensions', () => {
@@ -104,7 +75,8 @@ test('gateway uses protobuf HTTP with correlated packets, generation checks and 
     const { cmd, cid } = codec.decode(Packet, Buffer.concat(chunks))
     assert.equal(request.headers['x-command'], String(cmd))
     assert.equal(request.method, 'POST')
-    const payload = codec.encode(schema.commands.byId.response, { flag: true })
+    const payload = cmd === 5 ? codec.encode(schema.commands.send.response, { message: { id: '2' } }) :
+      codec.encode(schema.commands.byId.response, { messages: { 1: { id: '1' } } })
     response.writeHead(200, { 'Content-Type': 'application/x-protobuf' })
     response.end(gzipSync(codec.encode(Packet, { cmd, cid, payload })))
   })
@@ -113,7 +85,7 @@ test('gateway uses protobuf HTTP with correlated packets, generation checks and 
   const fetcher = (_, options) => fetch(`http://127.0.0.1:${server.address().port}`, options)
   const gateway = createGateway({ ...context, fetcher })
   for (const op of ['send', 'recall', 'unknown', 'constructor']) await assert.rejects(gateway.call(op, {}), /forbidden/)
-  assert.deepEqual(await gateway.call('byId', {}), { flag: true })
+  assert.equal((await gateway.call('byId', { messageIds: ['1'] })).messages['1'].id, '1')
   await createGateway({ ...context, fetcher, writable: true }).call('send', {}, 'test')
   context.store.set('generation', null)
   await assert.rejects(gateway.call('byId', {}), /auth/)
@@ -175,7 +147,7 @@ function socketFixture() {
 test('heartbeat, immediate ACK, gzip, direct, sid-only and batch pushes use a bounded socket lifetime', async (t) => {
   const context = fixture(t)
   const { socket, sent } = socketFixture()
-  const push = { cmd: 6, payload: codec.encode(PushMessagesRequest, { flag: true }) }
+  const push = { cmd: 6, payload: codec.encode(PushMessagesRequest, { messagesAtMe: { 1: true } }) }
   const results = []
   const frames = createFrames({ schema, gateway: { codec, call(op, input) {
     if (op === 'bySid') {
@@ -183,8 +155,8 @@ test('heartbeat, immediate ACK, gzip, direct, sid-only and batch pushes use a bo
       return { packets: { second: push } }
     }
     assert.equal(op, 'byId')
-    assert.deepEqual(input, { messageIds: ['test'] })
-    return { flag: false }
+    assert.deepEqual(input, { messageIds: ['123'] })
+    return { messages: { 123: { id: '123' } } }
   } } })
   let tick
   const timers = { setTimeout() {}, clearTimeout() {}, setInterval(fn, interval) {
@@ -196,11 +168,11 @@ test('heartbeat, immediate ACK, gzip, direct, sid-only and batch pushes use a bo
   tick()
   socket.receive({ ...push, sid: 'first' })
   socket.receive({ cmd: 6000, sid: 'second' })
-  socket.receive({ cmd: 134, sid: 'third', payload: codec.encode(BatchCopy, { messageIds: ['test'] }) })
+  socket.receive({ cmd: 134, sid: 'third', payload: codec.encode(BatchCopy, { messageIds: ['123'] }) })
   assert.deepEqual(sent.map(({ cmd, sid }) => [cmd, sid]), [[4, undefined], [1, 'first'], [1, 'second'], [1, 'third']])
   assert.equal(results.length, 0)
   await setImmediate()
-  assert.deepEqual(results, [{ flag: true }, { flag: true }, { flag: false }])
+  assert.deepEqual(results.map((item) => item.messagesAtMe?.[1] ?? item.messages[123].id), [true, true, '123'])
   context.controller.abort()
   assert.equal(await task, 'aborted')
   assert.equal(socket.closed, true)

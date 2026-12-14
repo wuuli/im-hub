@@ -289,10 +289,23 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       const reply = await api('bot.info', 'GET', '/open-apis/bot/v3/info', {
         params: {}, jq: '{ok, identity, open_id: (.data.open_id // .data.bot.open_id // .bot.open_id)}'
       })
-      if (!bot || reply.identity !== 'bot' || !reply.ok || !isOpenId(reply.open_id)) {
+      if (!bot || (reply.identity && reply.identity !== 'bot')) {
         throw new LarkError('无法确认飞书机器人身份。', 'invalid', 'identity')
       }
+      if (reply.identity !== 'bot' || !reply.ok || !isOpenId(reply.open_id)) {
+        throw new LarkError('机器人身份查询未返回完整结果。')
+      }
       return { ownerId: reply.open_id, type: 'lark-bot', profile }
+    },
+    async botGroups(pageToken) {
+      if (!bot) throw new LarkError('列举机器人群聊需要机器人身份。', 'invalid')
+      const reply = await api('bot.groups', 'GET', CHATS_PATH, {
+        params: { page_size: '100', ...(pageToken && { page_token: pageToken }) },
+        jq: '{ok, identity, data: (.data | {has_more, page_token, items: [.items[].chat_id]})}'
+      })
+      const page = readPage(reply, pageToken, 'bot')
+      if (!page.items.every(isChatId)) throw new LarkError('机器人群聊编号无效。', 'invalid')
+      return page
     },
     // The bot's own messages carry the app ID as sender, not its open_id.
     async appId() {
@@ -544,7 +557,7 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
         },
         jq: LIST_FIELDS, onRequest
       })
-      const { items, nextPage } = readPage(reply, pageToken)
+      const { items, nextPage } = readPage(reply, pageToken, identity)
       return { messages: items, nextPage }
     }
   }

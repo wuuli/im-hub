@@ -29,7 +29,7 @@ function fixture(context) {
 function diagnostic(root, options) {
   return doctor({ root, signal, platform: 'win32', version: 'v22.13.0',
     now: () => Date.parse(lastRound) + 30_000,
-    backgroundStatus: () => ({ state: '运行中', watchdog: true }), readLastRound: () => lastRound,
+    backgroundStatus: () => ({ state: '运行中', watchdog: true, priority: 5 }), readLastRound: () => lastRound,
     readUnexpectedErrors: () => 0,
     resolveEntry: () => 'fixture.mjs',
     makeLark: () => ({ auth: async () => ({ scopes: REQUIRED_SCOPES }), checkChat: async () => {} }),
@@ -39,6 +39,19 @@ function diagnostic(root, options) {
 function byId(result) {
   return Object.fromEntries(result.checks.map((check) => [check.id, check]))
 }
+
+test('Windows installer requests priority 5 and doctor warns about a low or unknown priority', async (t) => {
+  assert.match(readFileSync(new URL('./scripts/install-autostart.ps1', import.meta.url), 'utf8'), /\$settings\.Priority = 5\b/)
+  const { root, save } = fixture(t)
+  save({ webhookUrl: address })
+  for (const priority of [5, 7, null]) {
+    const result = await diagnostic(root, { backgroundStatus: () => ({ state: '运行中', watchdog: true, priority }) })
+    const check = byId(result).task_priority
+    assert.equal(check.ok, priority === 5)
+    assert.equal(check.priority, priority)
+    assert.equal(check.severity, 'warning')
+  }
+})
 
 test('doctor checks each route and watched chat without echoing secrets or writing files', async (t) => {
   const { root, save, local } = fixture(t)

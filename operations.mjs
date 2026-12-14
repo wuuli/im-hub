@@ -47,14 +47,16 @@ export function backgroundStatus() {
       $_.Enabled -and $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' -and $_.StartBoundary -and
       !$_.EndBoundary -and $_.Repetition.Interval -eq 'PT5M' -and !$_.Repetition.Duration
     }
+    Write-Output $task.Settings.Priority
     exit ([int]($task.State -eq 'Running') + 2 * [int][bool]$watchdog)
   `
-  const { status } = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', query], {
-    windowsHide: true, stdio: 'ignore', timeout: 10_000,
+  const { status, stdout } = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', query], {
+    windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: 10_000,
     env: { ...process.env, FEISHU_BRIDGE_TASK: process.env.FEISHU_BRIDGE_TASK || 'FeishuAtMeBridge' }
   })
   if (status === null || status < 0 || status > 3) return { state: '不可用', watchdog: null }
-  return { state: status & 1 ? '运行中' : '未运行', watchdog: Boolean(status & 2) }
+  const priority = /^\d+$/.test(stdout?.trim()) ? Number(stdout.trim()) : null
+  return { state: status & 1 ? '运行中' : '未运行', watchdog: Boolean(status & 2), priority }
 }
 
 async function status(state, config, signal, print, larkClient) {
@@ -63,6 +65,9 @@ async function status(state, config, signal, print, larkClient) {
     print(`后台任务 ${backgroundStatus().state}，机器人消息连接 ${connectionCheck(state?.get('botConnection'), config.profile, now).next}`)
     if (config.botSource.docComments) {
       print(`文档评论连接 ${connectionCheck(state?.get('botCommentConnection'), config.profile, now).next}`)
+    }
+    if (config.botSource.cardActions) {
+      print(`卡片回调连接 ${connectionCheck(state?.get('botCardConnection'), config.profile, now).next}`)
     }
   } else {
     const lastRoundAt = state?.get('lastRoundAt')

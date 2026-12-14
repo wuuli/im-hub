@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import { channelHealth, createBindings, createReceiver, webReader } from './channels/web/receive.mjs'
 import { readArgs } from './runtime.mjs'
 import { createLark } from './lark.mjs'
+import { readSchema } from './channels/web/schema.mjs'
+import { createCodec } from './channels/web/protobuf.mjs'
 
 const time = 1_700_000_000_123
 const chatId = 'oc_fixture'
@@ -48,15 +50,43 @@ test('bindings need one matching position and exact milliseconds, current accoun
   lark.latestMetadata = () => ({ ...latest, create_time: '1700000000' })
   await assert.rejects(bindings.bind(chatId), /mapping/)
   assert.deepEqual(store.get('bindings'), original)
-  await assert.rejects(webReader({ call: () => ({ hasMore: true, results: [] }) }).search('fixture'), /mapping/)
-  const gateway = { call: (op, input) => {
+  await assert.rejects(webReader({ call: () => ({ header: { hasMore: true }, results: [] }) }).search('fixture'), /mapping/)
+})
+
+test('binding and push classification use the bundled search header, position map, millisecond time and mention map', async () => {
+  const schema = readSchema()
+  const codec = createCodec(schema)
+  const push = { messages: { 4: { id: '4', chatId: '1', position: 17, createTime: 1700000000, createTimeMs: time } },
+    messagesAtMe: { 4: true } }
+  const gateway = { call(op, input) {
+    const { request, response } = schema.commands[op]
+    const decoded = codec.decode(request, codec.encode(request, input))
+    let result
     if (op === 'search') {
-      assert.equal(input.header.query, 'fixture')
-      return { results: [{ type: 3, id: '1' }, { type: 3, id: '2' }] }
+      assert.equal(decoded.header.query, 'fixture')
+      assert.equal(decoded.header.searchContext.commonFilter.includeOuterTenant, true)
+      result = { header: { hasMore: false }, results: [{ type: 3, id: '1' }, { type: 3, id: '2' }] }
+    } else if (op === 'chats') {
+      result = { chats: { 1: { id: '1', name: 'fixture' }, 2: { id: '2', name: 'other' } } }
+    } else {
+      assert.equal(op, 'byPosition')
+      assert.deepEqual(decoded.positions, [17])
+      result = { messages: { 17: push.messages[4] } }
     }
-    return { chats: { 1: { id: '1', name: 'fixture' }, 2: { id: '2', name: 'other' } } }
+    return codec.decode(response, codec.encode(response, result))
   } }
-  assert.deepEqual(await webReader(gateway).search('fixture'), ['1'])
+  const { store, now, lark } = fixture()
+  const binding = createBindings({ store, lark, now, reader: webReader(gateway), guard: { check() {} } })
+  assert.equal((await binding.bind(chatId)).id, '1')
+  const hints = []
+  const receiver = createReceiver({ store, now, watched: () => true, hint: (...args) => hints.push(args) })
+  const name = schema.names.PushMessagesRequest
+  receiver.receive(codec.decode(name, codec.encode(name, push)))
+  assert.deepEqual(hints, [['mentioned'], ['chat', chatId]])
+  receiver.mention(chatId, new Date(time).toISOString())
+  assert.equal(store.has('misses'), false)
+  push.messages[4].isRemoved = true
+  await assert.rejects(binding.bind(chatId), /mapping/)
 })
 
 test('a failed 24-hour check removes the binding and requires a new explicit bind', async () => {
@@ -81,9 +111,9 @@ test('pushes produce only wake hints and counters, with watched chat and self-DM
   const hints = []
   const receiver = createReceiver({ store, now, userId: '9', watched: (id) => id === chatId, hint: (...args) => hints.push(args) })
   receiver.receive({ messages: [
-    { chatId: '1', createTime: time, isAtMe: true, content: 'private fixture' },
+    { id: '4', chatId: '1', createTime: time, content: 'private fixture' },
     { chatId: '2', fromId: '9' }, { chatId: '2', fromId: '8' }, { chatId: '3' }
-  ], chats: { 2: { type: 1 } } })
+  ], messagesAtMe: { 4: true }, chats: { 2: { type: 1 } } })
   assert.deepEqual(hints, [['mentioned'], ['chat', chatId], ['direct_message']])
   assert.equal(store.get('ignored'), 2)
   receiver.mention(chatId, new Date(time).toISOString())
@@ -97,7 +127,7 @@ test('pushes produce only wake hints and counters, with watched chat and self-DM
 test('only corresponding hints in the last two minutes count and four daily misses warn', () => {
   const { store, now, advance } = fixture()
   const receiver = createReceiver({ store, now, userId: '9', watched: () => false, hint() {} })
-  receiver.receive({ messages: [{ chatId: '3', createTime: time, isAtMe: true }] })
+  receiver.receive({ messages: [{ id: '4', chatId: '3', createTime: time }], messagesAtMe: { 4: true } })
   advance(120_001)
   store.set('connection', { at: now(), status: 'connected' })
   for (let i = 0; i < 4; i++) {

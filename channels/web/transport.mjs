@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { isMessageId, isThreadId } from '../../lark.mjs'
-import { internalId, matchingPosition, mismatch, reference } from './receive.mjs'
+import { internalId, matchingPosition, mismatch, reference, removed } from './receive.mjs'
 
 const senderKind = (type) => type === 'user' ? 'user' : ['app', 'bot'].includes(type) ? 'bot' : undefined
 
@@ -38,7 +38,7 @@ async function recent(reader, chat, count) {
     const page = await reader.positions(chat.id, positions)
     for (const message of page) {
       if (message.chatId !== chat.id || !positions.includes(Number(message.position))) mismatch()
-      if (!message.deleted) messages.push(message)
+      if (!removed(message)) messages.push(message)
     }
   }
   return messages
@@ -68,14 +68,27 @@ async function memberDetails(gateway, ids) {
   return result
 }
 
+// The web Chatter record has no open ID. Require independent evidence for
+// confirmed human mentions from the same message on both sides.
+function verifyMember(official, messages, chatId, internalChatId, openId, memberId) {
+  const senders = new Set()
+  for (const item of official) {
+    if (item.chat_id !== chatId || item.deleted || item.sender?.sender_type !== 'user' || item.sender.id !== openId) continue
+    const message = matchingPosition(messages, internalChatId, reference(item, chatId))
+    if (message && message.fromType === 1) senders.add(message.fromId)
+  }
+  if (senders.size !== 1 || !senders.has(memberId)) mismatch()
+}
+
 async function resolveMentions(row, lark, gateway, reader, chat) {
   if (!row.bots.length && !row.users.length) return []
   if (row.users.length && (row.trigger !== 'owner' || !row.confirmed_at)) mismatch()
   const candidates = new Set()
-  for (const message of await recent(reader, chat, 200)) {
+  const messages = await recent(reader, chat, 200)
+  const evidence = row.users.length ? await lark.readContext(row.chat_id, 50) : []
+  for (const message of messages) {
     if (message.fromId) candidates.add(message.fromId)
     for (const id of message.atUserIdList ?? []) candidates.add(id)
-    for (const id of message.content?.richText?.atIds ?? []) candidates.add(id)
   }
   const members = await memberDetails(gateway, candidates)
   const mentions = []
@@ -87,8 +100,8 @@ async function resolveMentions(row, lark, gateway, reader, chat) {
       if (official.length !== 1 || official[0].id !== id) mismatch()
       const matches = [...members.values()].filter((member) => member.name === name && memberKind(member, gateway.schema) === kind)
       const [match] = matches
-      if (matches.length !== 1 || (match.openId && match.openId !== id) || (kind === 'user' && match.openId !== id) ||
-          mentions.some((item) => item.id === match.id)) mismatch()
+      if (matches.length !== 1 || mentions.some((item) => item.id === match.id)) mismatch()
+      if (kind === 'user') verifyMember(evidence, messages, row.chat_id, chat.id, id, match.id)
       mentions.push({ id: match.id, name })
     }
   }
@@ -201,7 +214,7 @@ export function createTransport({ lark, gateway, bindings, reader, credentials, 
       const { messages } = await gateway.call('byId', { messageIds: [id] })
       const matches = Object.values(messages ?? {}).filter((entry) => entry.id === id)
       const [message] = matches
-      if (matches.length !== 1 || message.chatId !== chatId || message.fromId !== credentials.userId || message.deleted ||
+      if (matches.length !== 1 || message.chatId !== chatId || message.fromId !== credentials.userId || removed(message) ||
           (message.cid && message.cid !== row.cid)) mismatch()
       await gateway.call('recall', { id }, undefined, () => { dispatched = true })
       return { status: 'recalled' }

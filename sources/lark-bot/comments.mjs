@@ -1,6 +1,5 @@
 // Cloud document comment notices for the bot: comments and replies that mention it. The event carries
 // IDs only; the delivery reads the comment text, quote, title and author name when it posts.
-import { setTimeout as sleep } from 'node:timers/promises'
 import { hubMessage } from '../../message.mjs'
 import { isoTime, messageTime } from '../lark-cli/events.mjs'
 import { isOpenId } from '../lark-cli/lark.mjs'
@@ -25,46 +24,4 @@ export function commentMessage(input, auth) {
     file_token: input.file_token, file_type: input.file_type, comment_id: input.comment_id, reply_id: input.reply_id,
     notice_type: input.notice_type, sender_open_id: input.from_open_id, time: isoTime(time)
   }, auth.ownerId)
-}
-
-export function createCommentListener({ consume, entry, profile, state, auth, signal, spawn, log,
-  pause = sleep, now = Date.now }) {
-  let status
-  let retryMs = 1000
-  function mark(value) {
-    status = value
-    state.set('botCommentConnection', { status, profile, at: now() })
-  }
-  function receive(input, admit) {
-    const message = commentMessage(input, auth())
-    if (message) admit([message])
-  }
-  async function listen(admit, opened) {
-    try {
-      // Wait for the message consumer, so only one consumer starts the profile's event bus.
-      await opened
-      while (!signal.aborted) {
-        mark('connecting')
-        let readyAt
-        // Each start lets lark-cli register the bot's comment notice subscription once; the call is idempotent.
-        const code = await consume({ entry, profile, eventKey: COMMENT_EVENT_KEY, fields: COMMENT_FIELDS, signal, spawn, log,
-          ready() {
-            readyAt = now()
-            mark('ready')
-            log('文档评论消费进程就绪。')
-          },
-          receive: (input) => receive(input, admit)
-        })
-        if (signal.aborted) break
-        if (readyAt && now() - readyAt >= 30_000) retryMs = 1000
-        mark('retrying')
-        log(`文档评论事件流不可用（${code ?? '连接中断'}），${retryMs / 1000} 秒后重试。`)
-        await pause(retryMs, undefined, { signal })
-        retryMs = Math.min(30_000, retryMs * 2)
-      }
-    } finally {
-      mark('stopped')
-    }
-  }
-  return { listen, heartbeat: () => status && mark(status) }
 }
