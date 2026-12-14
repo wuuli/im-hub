@@ -55,17 +55,21 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
   let auth
   if (config?.botSource) {
     try {
-      const { ok, next, status } = connectionCheck(await readBotConnection?.(), config.profile, now())
-      add('bot_connection', '机器人消息连接', ok, next, { status })
+      const { ok, next, ...details } = connectionCheck(await readBotConnection?.(), config.profile, now())
+      add('bot_connection', '机器人消息连接', ok, next, details)
     } catch {
       add('bot_connection', '机器人消息连接', false, '无法读取本地连接记录。')
     }
-    if (config.botSource.docComments) {
+    for (const [enabled, key, id, label] of [
+      [config.botSource.docComments, 'botCommentConnection', 'bot_comment_connection', '文档评论连接'],
+      [config.botSource.cardActions, 'botCardConnection', 'bot_card_connection', '卡片回调连接']
+    ]) {
+      if (!enabled) continue
       try {
-        const { ok, next, status } = connectionCheck(await readBotConnection?.('botCommentConnection'), config.profile, now())
-        add('bot_comment_connection', '文档评论连接', ok, next, { status })
+        const { ok, next, status } = connectionCheck(await readBotConnection?.(key), config.profile, now())
+        add(id, label, ok, next, { status })
       } catch {
-        add('bot_comment_connection', '文档评论连接', false, '无法读取本地连接记录。')
+        add(id, label, false, '无法读取本地连接记录。')
       }
     }
   } else {
@@ -161,9 +165,12 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
   }
 
   if (platform === 'win32') {
-    const { state: background, watchdog } = backgroundStatus()
+    const { state: background, watchdog, priority = null } = backgroundStatus()
     add('background', 'Windows 后台任务', background === '运行中', background === '运行中' ? '正在运行。' :
       background === '未运行' ? '请运行 scripts/install-autostart.ps1。' : '请检查 Windows 任务计划程序。')
+    add('task_priority', 'Windows 任务优先级', priority === 5, priority === 5 ? '5（正常）。' :
+      `当前${priority === null ? '无法读取优先级' : `为 ${priority}`}，请用 scripts/install-autostart.ps1 重新注册为 5。`,
+    { priority, severity: 'warning' })
     add('watchdog', 'Windows 看门狗', watchdog === true, watchdog ? '每 5 分钟触发。' :
       watchdog === null ? '无法读取触发器，请检查 Windows 任务计划程序。' :
         '缺少每 5 分钟触发器，请运行 scripts/install-autostart.ps1。', { configured: watchdog })
