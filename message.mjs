@@ -21,6 +21,7 @@ export function hubMessage(event, account = null) {
   const dm = event.type === 'direct_message' || event.type === 'bot_direct_message'
   const senderId = event.sender_open_id ?? event.senderOpenId ?? null
   return { source, account, id, key: `${source}:${id}`, kind: kinds[event.type] ?? event.type,
+    ...(event.type === 'bot_card_action' && { card: { card_message_id: event.card_message_id, action: event.action } }),
     conversation: topic && !dm ? { kind: 'thread', id: topic, parent: event.chat_id } :
       { kind: dm ? 'dm' : 'group', id: event.chat_id, parent: null },
     sender: { id: senderId, is_self: Boolean(event.ownWatched || (account && senderId === account)), is_bot: false },
@@ -37,6 +38,7 @@ export function notificationEvent(message) {
     return { type: message.kind, message_id: message.id, ...message.comment, sender_open_id: sender.id, time: message.time }
   }
   return { type: types[message.kind] ?? message.kind, chat_id: conversation.parent ?? conversation.id,
+    ...message.card,
     message_id: message.id, ...(thread && { thread_id: thread }), ...(root && { root_id: root }),
     ...(includeSender && { sender_open_id: sender.id }), time: message.time, message_link: message.link,
     ...(chatLink && { chatLink }), ...(ownWatched && { ownWatched }) }

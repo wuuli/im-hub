@@ -198,7 +198,19 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 }
 ```
 
-群消息仅在 `mentions[].id` 包含当前机器人编号时产生 `bot_mentioned`。省略 `allowedChats` 允许所有群，空数组拒绝所有群。私聊由 `includeDirect` 独立控制，默认为 `true`，产生 `bot_direct_message`。只接收用户消息，排除机器人自身。正式接收所有点名和私聊时，去掉这两个筛选字段。路由的 `chats` 会进一步过滤所有会话，包括私聊。此来源不继承环境变量里的默认 Webhook，不做用户搜索、整群轮询或订阅取件。
+群消息仅在 `mentions[].id` 包含当前机器人编号时产生 `bot_mentioned`。省略 `allowedChats` 允许所有群，空数组拒绝所有群。私聊由 `includeDirect` 独立控制，默认为 `true`，产生 `bot_direct_message`。只接收用户消息，排除机器人自身。正式接收所有点名和私聊时，去掉这两个筛选字段。路由的 `chats` 会进一步过滤所有会话，包括私聊。此来源不继承环境变量里的默认 Webhook，不做用户搜索或订阅取件。
+
+### 接收卡片交互
+
+应用的「事件与回调 → 回调配置」选择长连接并订阅 `card.action.trigger`，开通 `im:message:readonly`。在 `lark-bot` 来源上设置 `"cardActions": true`，路由限定了 `types` 时加入 `bot_card_action`。该功能默认关闭。lark-cli 1.0.101 每个应用只允许一个卡片消费者，SDK 自动回复空成功应答。
+
+每次点击按事件编号去重。收件 bot 会看到原卡片消息编号、会话、操作者、时间及控件值。控件值作为外部数据保存在本地队列，Webhook 只接收元数据。按会话分 chat 时，同一卡片的点击进入同一 chat。回调缺少会话类型，限制群或关闭私聊时，只接收能由白名单或已知会话确认符合条件的回调。`doctor` 的 `bot_card_connection` 显示卡片消费者状态。
+
+### 断线补收
+
+消息消费者退出或 CLI 报告底层断线持续 60 秒后，每 30 秒以机器人身份轮询群点名及已知私聊。重连后补读断开窗口，成功后停止轮询。CLI 报告丢事件也会触发补读。每轮重叠 60 秒，与长连接共用消息去重记录。身份查询失败时继续使用同一 profile 的已核实身份，两次连续失败启动轮询，复核发现身份变化时停止。首次启动需要先确认身份。
+
+列群需要 `im:chat:read`，配置 `allowedChats` 后只查指定群。收群点名需 `im:message.group_at_msg:readonly` 或群消息权限，补读群历史需 `im:message.group_msg`。另需 `im:message:readonly` 和私聊权限 `im:message.p2p_msg:readonly`。飞书只允许用户身份列举私聊，机器人从本机已有投递和新消息记录会话编号。断线期间首次联系、未被 CLI 报告的静默漏收、卡片点击和文档评论可能无法补齐。
 
 ### 按飞书会话分 chat
 
@@ -305,7 +317,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autost
 node cli.mjs doctor --json
 ```
 
-2. 检查 `bot_connection`。`ready` 表示本地消费进程发出了就绪标记。`connecting` 表示正在启动，`retrying` 表示等待重连，`stale` 表示超过 45 秒没有心跳，`stopped` 表示进程已停止，`missing` 表示当前 profile 暂无记录。CLI 负责底层连接，消费进程退出或 30 秒内未就绪时，IM Hub 从 1 秒开始退避重试，最长间隔 30 秒。断线期间的消息可能无法补齐。
+2. 检查 `bot_connection`。`mode` 为 `stream`、`polling` 或 `recovering` 时分别表示长连接、轮询兜底或恢复补收。`lastStreamAt` 记录最近就绪、连接成功或收到事件的时间，`lastPollAt` 记录最近完整轮询成功的时间。`connecting` 表示正在启动，`retrying` 表示等待重连，`stale` 表示超过 45 秒没有心跳，`stopped` 表示进程已停止，`missing` 表示当前 profile 暂无记录。消费进程退出或 30 秒内未就绪时，IM Hub 从 1 秒开始退避重试，最长间隔 30 秒。Windows 安装脚本将任务优先级设为 5，`doctor` 的 `task_priority` 对其他值告警。
 3. 请测试人员在允许的群内分别发送点名和普通消息，核对 Orca 只收到一次点名且带正文。用 `node cli.mjs status <消息编号> --route bot-inbox` 核实 Accepted 回执。允许私聊后再核对私聊。就绪标记无法证明飞书上游和投递全程可用。
 4. 结束测试或回退时，在同一窗口和包目录执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1 -TaskName $env:FEISHU_BRIDGE_TASK`。用 `node <JS入口> --profile example-bot event status --current --json` 确认该应用的本地总线已退出。若仍有连接，请负责人核对其他消费者并确认释放后再恢复原接收端。
 

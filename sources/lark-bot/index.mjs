@@ -1,9 +1,11 @@
 import { createInterface } from 'node:readline'
-import { setTimeout as sleep } from 'node:timers/promises'
-import { isMessageId, isThreadId, LarkError, spawnLark, terminate } from '../lark-cli/lark.mjs'
+import timers from 'node:timers/promises'
+import { isChatId, isMessageId, isOpenId, isThreadId, LarkError, spawnLark, terminate } from '../lark-cli/lark.mjs'
 import { toEvent } from '../lark-cli/events.mjs'
 import { hubMessage } from '../../message.mjs'
-import { createCommentListener } from './comments.mjs'
+import { commentMessage, COMMENT_EVENT_KEY, COMMENT_FIELDS } from './comments.mjs'
+import { cardMessage, CARD_EVENT_KEY, CARD_FIELDS } from './cards.mjs'
+import { createRecovery } from './recovery.mjs'
 
 const eventKey = 'im.message.receive_v1'
 const fields = '{type,message_id,chat_id,chat_type,create_time,sender_id,sender_type,thread_id,root_id,mentions:[(.mentions // [])[] | {id}]}'
@@ -49,11 +51,23 @@ export function connectionCheck(record, profile, now) {
     record.status !== 'stopped' && !(age >= 0 && age <= heartbeatMs * 3) ? 'stale' : record.status
   const next = status === 'missing' ? '尚无当前 profile 的连接记录。' : status === 'stale' ?
     '消费进程心跳已过期。' : `${labels[status]}。`
-  return { status, ok: status === 'ready', next }
+  if (!record?.mode || status === 'missing') return { status, ok: status === 'ready', next }
+  const mode = status === 'stale' ? 'stale' : record.mode
+  const modes = { stream: '长连接', polling: '轮询兜底', recovering: '长连接恢复补收',
+    connecting: '连接中', stopped: '已停止', stale: '心跳过期' }
+  const format = (value) => Number.isFinite(value) ? new Date(value).toISOString() : null
+  const lastStreamAt = format(record.lastStreamAt)
+  const lastPollAt = format(record.lastPollAt)
+  const pollError = record.pollError ?? null
+  const problem = pollError === 'permissions' ? '历史读取权限不足。' : pollError ? '历史读取不完整。' : ''
+  const identity = record.identityFailures ? '机器人身份待复核。' : ''
+  return { status, mode, lastStreamAt, lastPollAt, pollError, ok: mode === 'stream',
+    next: `${next}当前${modes[mode]}。长连接最近成功 ${lastStreamAt ?? '暂无'}，轮询最近成功 ${lastPollAt ?? '暂无'}。${identity}${problem}` }
 }
 
 // One lark-cli consumer per event key; all of them share the profile's single event bus connection.
-export function consume({ entry, profile, eventKey, fields, signal, spawn, ready, receive, log }) {
+export function consume({ entry, profile, eventKey, fields, signal, spawn, ready, receive, log, connection, dropped }) {
+  signal.throwIfAborted()
   const child = spawn(entry, ['--profile', profile, 'event', 'consume', eventKey, '--as', 'bot', '--jq', fields], 'pipe')
   return new Promise((resolve, reject) => {
     let output
@@ -76,7 +90,12 @@ export function consume({ entry, profile, eventKey, fields, signal, spawn, ready
     diagnostics.on('line', (line) => {
       if (stopping) return
       try {
-        if (/\bWARN\b/.test(line)) log('机器人消费进程报告警告，请检查是否漏收事件。')
+        const source = /^\[source\] feishu-websocket: (connecting|connected|disconnected|reconnecting)\b/.exec(line)
+        if (source) connection?.(source[1])
+        if (/\bWARN\b/.test(line)) {
+          log('机器人消费进程报告警告，请检查是否漏收事件。')
+          if (/drop|skipping|skipped/i.test(line)) dropped?.()
+        }
         if (output || line !== `[event] ready event_key=${eventKey}`) return
         clearTimeout(timer)
         ready()
@@ -87,7 +106,10 @@ export function consume({ entry, profile, eventKey, fields, signal, spawn, ready
           if (stopping) return
           try {
             let input
-            try { input = JSON.parse(text) } catch { return log('已跳过无法解析的机器人事件。') }
+            try { input = JSON.parse(text) } catch {
+              dropped?.()
+              return log('已跳过无法解析的机器人事件。')
+            }
             receive(input)
           } catch (error) { stop(error) }
         })
@@ -106,44 +128,93 @@ export function consume({ entry, profile, eventKey, fields, signal, spawn, ready
   })
 }
 
-export function createBotSource({ entry, config, lark, state, signal: outer, log, spawn = spawnLark, pause = sleep, now = Date.now }) {
-  const { profile } = config
-  // Lets a failed consumer stop the other one.
-  const halt = new AbortController()
-  const signal = AbortSignal.any([outer, halt.signal])
-  let auth
+function secondaryListener({ consume, entry, profile, state, signal, spawn, log, pause, now,
+  key, label, eventKey, fields, map }) {
   let status
   let retryMs = 1000
   function mark(value) {
     status = value
-    state.set('botConnection', { status, profile, at: now() })
+    state.set(key, { status, profile, at: now() })
   }
+  function receive(input, admit) {
+    const message = map(input)
+    if (message) admit([message])
+  }
+  async function listen(admit, opened) {
+    try {
+      // Wait for the message consumer, so only one consumer starts the profile's event bus.
+      await opened
+      while (!signal.aborted) {
+        mark('connecting')
+        let readyAt
+        const code = await consume({ entry, profile, eventKey, fields, signal, spawn, log,
+          ready() {
+            readyAt = now()
+            mark('ready')
+            log(`${label}消费进程就绪。`)
+          },
+          receive: (input) => receive(input, admit)
+        })
+        if (signal.aborted) break
+        if (readyAt && now() - readyAt >= 30_000) retryMs = 1000
+        mark('retrying')
+        log(`${label}事件流不可用（${code ?? '连接中断'}），${retryMs / 1000} 秒后重试。`)
+        await pause(retryMs, undefined, { signal })
+        retryMs = Math.min(30_000, retryMs * 2)
+      }
+    } finally {
+      mark('stopped')
+    }
+  }
+  return { listen, heartbeat: () => status && mark(status) }
+}
+
+export function createBotSource({ entry, config, lark, state, signal: outer, log, spawn = spawnLark,
+  pause = timers.setTimeout, now = Date.now }) {
+  const { profile } = config
+  const halt = new AbortController()
+  const signal = AbortSignal.any([outer, halt.signal])
+  const recovery = createRecovery({ state, config, lark, signal, now, log })
+  const { mark } = recovery
+  let auth
+  let retryMs = 1000
+  let needsIdentity = false
   async function retry(code) {
     mark('retrying')
     log(`机器人事件流不可用（${code ?? '连接中断'}），${retryMs / 1000} 秒后重试。`)
     await pause(retryMs, undefined, { signal })
     retryMs = Math.min(30_000, retryMs * 2)
   }
+  async function refreshIdentity() {
+    try {
+      const current = await lark.botIdentity()
+      if (auth && auth.ownerId !== current.ownerId) {
+        throw new LarkError('机器人身份与状态目录不匹配。', 'invalid', 'identity')
+      }
+      if (!auth) state.set('identity', current)
+      auth = current
+      needsIdentity = false
+      recovery.identity(true)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!(error instanceof LarkError) || error.outcome === 'identity') throw error
+      needsIdentity = true
+      recovery.identity(false)
+      if (auth) log('机器人身份查询失败，沿用本地已核实身份并稍后复核。')
+    }
+  }
   async function init() {
     const saved = state.get('identity')
-    if (saved && (saved.type !== 'lark-bot' || saved.profile !== profile)) {
+    if (saved && (saved.type !== 'lark-bot' || saved.profile !== profile || !isOpenId(saved.ownerId))) {
       throw new LarkError('请为机器人 profile 使用独立的数据目录。', 'invalid', 'identity')
     }
-    for (;;) {
+    auth = saved
+    do {
       signal.throwIfAborted()
       mark('connecting')
-      try {
-        auth = await lark.botIdentity()
-        if (saved && saved.ownerId !== auth.ownerId) {
-          throw new LarkError('机器人身份与状态目录不匹配。', 'invalid', 'identity')
-        }
-        if (!saved) state.set('identity', auth)
-        return
-      } catch (error) {
-        if (!(error instanceof LarkError) || error.outcome === 'identity') throw error
-        await retry('身份查询失败')
-      }
-    }
+      await refreshIdentity()
+      if (!auth) await retry('身份查询失败')
+    } while (!auth)
   }
   // Bot events never include the bot's own messages, so a reply it posted is found in the thread history.
   let appId
@@ -185,9 +256,13 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
       log(`未能给 ${message.kind} ${message.id} 添加收到表情（${reason}），不影响投递。`)
     })
   }
-  function receive(input, admit) {
+  function receive(input, admit, history = false) {
+    if (!config.allowedChats && input?.type === eventKey && input.chat_type === 'group' && isChatId(input.chat_id)) {
+      recovery.groups.add(input.chat_id)
+    }
     const message = botMessage(input, auth, config)
     if (message) {
+      if (message.kind === 'bot_direct_message') recovery.remember(input.chat_id)
       if (config.followTopics && message.kind === 'bot_mentioned') {
         state.followTopics([...replyTopics(input), input.message_id], now())
       }
@@ -196,7 +271,7 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
       if (config.ackReaction) for (const fresh of admitted) acknowledge(fresh)
       return
     }
-    const reply = config.followTopics && topicReply(input, auth, config)
+    const reply = !history && config.followTopics && topicReply(input, auth, config)
     if (reply) {
       follow(input, reply, admit).catch((error) => {
         if (!signal.aborted) log(`话题跟帖未能核对机器人是否参与（${error instanceof LarkError ? error.message : '内部错误'}），已跳过。`)
@@ -204,48 +279,72 @@ export function createBotSource({ entry, config, lark, state, signal: outer, log
     }
   }
   async function listenMessages(admit, opened) {
+    while (!signal.aborted) {
+      let readyAt
+      let disconnected = false
+      mark('connecting')
+      const code = await consume({ entry, profile, eventKey, fields, signal, spawn, log,
+        connection(value) {
+          disconnected = value !== 'connected'
+          if (readyAt !== undefined) mark(disconnected ? 'retrying' : 'ready')
+        },
+        dropped: recovery.dropped,
+        ready() {
+          readyAt = now()
+          mark(disconnected ? 'retrying' : 'ready')
+          log('机器人消息消费进程就绪。')
+          opened()
+        },
+        receive(input) {
+          if (disconnected) {
+            disconnected = false
+            mark('ready')
+          }
+          recovery.received()
+          receive(input, admit)
+        }
+      })
+      if (signal.aborted) break
+      if (readyAt && now() - readyAt >= 30_000) retryMs = 1000
+      await retry(code)
+      signal.throwIfAborted()
+      needsIdentity = true
+    }
+  }
+  const shared = { consume, entry, profile, state, signal, spawn, log, pause, now }
+  const extra = []
+  if (config.docComments) extra.push(secondaryListener({ ...shared, key: 'botCommentConnection', label: '文档评论',
+    eventKey: COMMENT_EVENT_KEY, fields: COMMENT_FIELDS, map: (input) => commentMessage(input, auth) }))
+  if (config.cardActions) extra.push(secondaryListener({ ...shared, key: 'botCardConnection', label: '卡片回调',
+    eventKey: CARD_EVENT_KEY, fields: CARD_FIELDS,
+    map: (input) => cardMessage(input, auth, config, recovery.direct.has(input?.chat_id), recovery.groups.has(input?.chat_id)) }))
+
+  async function recover(admit) {
     try {
       while (!signal.aborted) {
-        let readyAt
-        const code = await consume({ entry, profile, eventKey, fields, signal, spawn, log,
-          ready() {
-            readyAt = now()
-            mark('ready')
-            log('机器人消息消费进程就绪。')
-            opened?.()
-          },
-          receive: (input) => receive(input, admit)
-        })
-        if (signal.aborted) break
-        if (readyAt && now() - readyAt >= 30_000) retryMs = 1000
-        await retry(code)
-        await init()
+        await timers.setTimeout(heartbeatMs, undefined, { signal })
+        if (needsIdentity) await refreshIdentity()
+        await recovery.tick((input) => receive(input, admit, true))
       }
+    } catch (error) {
+      if (!signal.aborted) throw error
+    }
+  }
+  async function listen(admit) {
+    let opened
+    const ready = new Promise((resolve) => { opened = resolve })
+    const tasks = [listenMessages(admit, opened).finally(opened), recover(admit),
+      ...extra.map((listener) => listener.listen(admit, ready))]
+    try {
+      await Promise.all(tasks)
     } finally {
+      halt.abort()
+      await Promise.allSettled(tasks)
       mark('stopped')
     }
   }
-  const comments = config.docComments && createCommentListener({ consume, entry, profile, state, auth: () => auth,
-    signal, spawn, log, pause, now })
-  async function listen(admit) {
-    if (!comments) return listenMessages(admit)
-    let opened
-    const ready = new Promise((resolve) => { opened = resolve })
-    const tasks = [listenMessages(admit, opened), comments.listen(admit, ready)]
-    try {
-      // Either consumer failing ends both, like a failure of the message consumer alone.
-      await Promise.race(tasks)
-      await Promise.all(tasks)
-    } catch (error) {
-      halt.abort()
-      throw error
-    } finally {
-      opened()
-      await Promise.allSettled(tasks)
-    }
-  }
-  return { id: 'feishu', type: 'lark-bot', init, listen, heartbeat: () => {
-    mark(status)
-    comments?.heartbeat()
+  return { id: 'feishu', type: 'lark-bot', init, listen, heartbeat() {
+    recovery.heartbeat()
+    for (const listener of extra) listener.heartbeat()
   } }
 }
