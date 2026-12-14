@@ -39,7 +39,11 @@ export async function checkChannels(plugins, context, registry) {
 
 export function channelStore(state, name, namespace) {
   const keyFor = (key) => `plugin:${name}:${JSON.stringify([namespace, key])}`
-  return { get: (key) => state.get(keyFor(key)), set: (key, value) => state.set(keyFor(key), value) }
+  return {
+    get: (key) => state.get(keyFor(key)),
+    set: (key, value) => state.set(keyFor(key), value),
+    update: (key, change) => state.update(keyFor(key), change)
+  }
 }
 
 export async function runChannel({ name, plugin, options }, { root, signal, state, lark, secrets, hint, notify, log }) {

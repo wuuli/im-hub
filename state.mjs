@@ -292,6 +292,13 @@ export function openState(directory, writable = false, acquireLock = writable) {
     },
     get,
     set,
+    update(key, change) {
+      return transaction(db, () => {
+        const next = change(get(key))
+        set(key, next)
+        return next
+      })
+    },
     has: (id, source = 'feishu') => Boolean(selectMessage.get(qualifiedSeen ? `${source}:${id}` : id)),
     close() {
       try {

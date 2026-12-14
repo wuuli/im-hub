@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { channelStore } from './channels.mjs'
 import { createAccountClient } from './channels/web/auth.mjs'
-import { credentialStore, doctor, manageAccount, start } from './channels/web/index.mjs'
+import { accountAccess, credentialStore, doctor, manageAccount, start } from './channels/web/index.mjs'
 import { qrMatrix, showQr } from './channels/web/qr.mjs'
 import { readArgs } from './runtime.mjs'
 import { availableTools } from './server.mjs'
@@ -247,6 +247,7 @@ test('daemon reports expired login with only a reason code and skips a disabled 
     } }
   await start(context)
   assert.equal(requests, 0)
+  await assert.rejects(accountAccess(metadata, context).client.ticket(credentials), /auth/)
   context.options.receive = true
   await start(context)
   assert.deepEqual(notices, [['channel_login_expired', 'auth']])
