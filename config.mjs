@@ -1,7 +1,7 @@
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { isChatId } from './lark.mjs'
+import { isChatId, isOpenId } from './lark.mjs'
 import { configureRoutes, isOrcaBot, isRouteName } from './routes.mjs'
 import { DEFAULT_TOPIC_LIMIT } from './watch.mjs'
 import { isAbsolute } from 'node:path'
@@ -61,13 +61,16 @@ function configureSend(input = {}) {
     throw new InputError('请检查发送开关、触发档位、传输、抄送路由和限额。')
   }
   const rules = bots.map((rule) => {
-    const { bot, chats, actions, perHour = 5 } = rule ?? {}
-    if (!isOrcaBot(bot) || Object.keys(rule).some((key) => !['bot', 'chats', 'actions', 'perHour'].includes(key)) ||
+    const { bot, chats, actions, perHour = 5, threadReplyOnly = false, onlyMentionBot } = rule ?? {}
+    const fields = ['bot', 'chats', 'actions', 'perHour', 'threadReplyOnly', 'onlyMentionBot']
+    if (!isOrcaBot(bot) || Object.keys(rule).some((key) => !fields.includes(key)) ||
         !Array.isArray(chats) || !chats.length || !chats.every(isChatId) || !positive(perHour) ||
-        !Array.isArray(actions) || !actions.length || !actions.every((item) => ['send', 'reply', 'mention-bot'].includes(item))) {
+        !Array.isArray(actions) || !actions.length || !actions.every((item) => ['send', 'reply', 'mention-bot'].includes(item)) ||
+        typeof threadReplyOnly !== 'boolean' || (threadReplyOnly && (!actions.includes('reply') || actions.includes('send'))) ||
+        (onlyMentionBot !== undefined && (!isOpenId(onlyMentionBot) || !actions.includes('mention-bot')))) {
       throw new InputError('发送白名单需要 bot、群编号、允许的动作和有效的每小时限额。')
     }
-    return { bot, chats, actions, perHour }
+    return { bot, chats, actions, perHour, threadReplyOnly, onlyMentionBot }
   })
   return { enabled, trigger, transport, bots: rules, notifyRoute, limits: { ...defaultLimits, ...limits }, keepTextDays }
 }

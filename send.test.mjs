@@ -150,6 +150,28 @@ test('reject raw mention markup, people, duplicates and ambiguous bot names befo
   assert.equal(f.sent.length, 0)
 })
 
+test('a restricted bot can only mention the configured member once inside an existing thread', async (t) => {
+  const f = fixture(t)
+  f.config.send.bots[0].threadReplyOnly = true
+  f.config.send.bots[0].onlyMentionBot = 'ou_helper'
+  f.config.send.bots.push({ bot: `bot:${alpha.id}`, chats: ['oc_first'], actions: ['send', 'reply', 'mention-bot'] })
+  f.save()
+  f.lark.chatBots = async () => [{ id: 'ou_helper', name: 'helper' }, { id: 'ou_other', name: 'other' }]
+  assert.equal((await f.run(reply('allowed'))).status, 'sent')
+  f.advance(5000)
+  await assert.rejects(f.run(reply('outside').filter((flag) => flag !== '--in-thread')), /已有话题/)
+  await assert.rejects(f.run([...reply('extra'), '--text', 'extra']), /一个指定机器人/)
+  await assert.rejects(f.run([...reply('many'), '--mention-bot', 'other']), /一个指定机器人/)
+  await assert.rejects(f.run(reply('other').map((arg) => arg === 'helper' ? 'other' : arg)), /指定机器人/)
+  await assert.rejects(f.run(['send', '--chat', 'oc_first', '--mention-bot', 'helper', '--request-key', 'new']), /已有话题/)
+  await assert.rejects(f.run(['send', '--reply-to', 'om_first', '--in-thread', '--text', 'alone', '--request-key', 'empty']), /指定机器人/)
+  f.lark.messageMetadata = async (id) => ({ message_id: id, chat_id: 'oc_first' })
+  await assert.rejects(f.run(reply('missing')), /已有话题/)
+  assert.equal(f.sent.length, 1)
+  f.config.send.bots[0].onlyMentionBot = 'helper'
+  assert.throws(() => configure(f.config), InputError)
+})
+
 test('atomic claim persists before transport and a timeout cannot be retried', async (t) => {
   const f = fixture(t)
   let calls = 0

@@ -37,17 +37,26 @@ async function identify(orca, signal) {
   }
 }
 
-function authorization(policy, caller, chat, action, mentions) {
+function authorization(policy, caller, target, args, text) {
   if (!isAutomationId(caller?.id) || policy.trigger !== 'bots') return
   const rules = policy.bots.filter(({ bot }) => {
     const selector = bot.slice(4)
     return isAutomationId(selector) ? selector === caller.id : selector === caller.name
   })
   if (!rules.length) return
-  const allowed = rules.some(({ chats, actions }) => chats.includes(chat) && actions.includes(action) &&
-    (!mentions.length || actions.includes('mention-bot')))
+  const scoped = rules.filter(({ chats }) => chats.includes(target.chatId))
+  const action = args.parentId ? 'reply' : 'send'
+  const allowed = scoped.some(({ actions }) => actions.includes(action) &&
+    (!args.mentions.length || actions.includes('mention-bot')))
   if (!allowed) throw new InputError('发送白名单未授权该群或动作。')
-  return Math.min(...rules.map(({ perHour }) => perHour))
+  if (scoped.some(({ threadReplyOnly }) => threadReplyOnly) && !(args.parentId && args.inThread && target.threadId)) {
+    throw new InputError('白名单只允许在已有话题内回复。')
+  }
+  const required = new Set(scoped.map(({ onlyMentionBot }) => onlyMentionBot).filter(Boolean))
+  if (required.size && (required.size !== 1 || text !== '' || args.mentions.length !== 1)) {
+    throw new InputError('白名单只允许单独提及一个指定机器人。')
+  }
+  return { perHour: Math.min(...rules.map(({ perHour }) => perHour)), onlyMentionBot: [...required][0] }
 }
 
 async function resolveBots(lark, state, identity, chatId, selectors, now, refresh = false) {
@@ -235,9 +244,13 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
     if (previous) return existing(previous, fingerprint)
     const identity = await verifyIdentity(state, lark)
     const target = await destination(lark, args.parentId, args.chatId)
-    const botLimit = authorization(policy, caller, target.chatId, args.parentId ? 'reply' : 'send', args.mentions)
+    const rule = authorization(policy, caller, target, args, text)
+    const botLimit = rule?.perHour
     if (botLimit && !copyRoute(config)) throw new InputError('请配置本人接收发送抄送的 send.notifyRoute。')
-    const bots = await resolveBots(lark, state, identity, target.chatId, args.mentions, now())
+    const bots = await resolveBots(lark, state, identity, target.chatId, args.mentions, now(), Boolean(rule?.onlyMentionBot))
+    if (rule?.onlyMentionBot && bots[0]?.id !== rule.onlyMentionBot) {
+      throw new InputError('白名单只允许提及指定机器人。')
+    }
     const client = botLimit && await prepare({ owner_id: identity.ownerId, app_id: identity.appId })
     const { row, claimed } = store.create({ ...args, ...identity, ...target, actor, fingerprint, bots, text,
       trigger: botLimit ? 'bots' : 'owner', textHash: hash(text) }, now(), policy.limits, botLimit)
