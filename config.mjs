@@ -2,7 +2,7 @@ import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { isChatId } from './lark.mjs'
-import { configureRoutes } from './routes.mjs'
+import { configureRoutes, isOrcaBot, isRouteName } from './routes.mjs'
 import { DEFAULT_TOPIC_LIMIT } from './watch.mjs'
 import { isAbsolute } from 'node:path'
 
@@ -44,6 +44,36 @@ function configurePlugins(plugins = []) {
     }
     return { name, enabled, options: { receive: false, send: false, ...options } }
   })
+}
+
+const defaultLimits = { perMinute: 2, perHour: 20, perChatPerHour: 10, maxChars: 2000 }
+const positive = (value) => Number.isSafeInteger(value) && value > 0
+const record = (value) => value && typeof value === 'object' && !Array.isArray(value)
+
+function configureSend(input = {}) {
+  const keys = ['enabled', 'trigger', 'transport', 'bots', 'limits', 'keepTextDays', 'notifyRoute']
+  if (!record(input) || Object.keys(input).some((key) => !keys.includes(key))) throw new InputError('send 配置无效。')
+  const { enabled = false, trigger = 'owner', transport = 'web', bots = [], limits = {},
+    keepTextDays = 90, notifyRoute = 'default' } = input
+  if (typeof enabled !== 'boolean' || !['owner', 'bots'].includes(trigger) || transport !== 'web' ||
+      !Array.isArray(bots) || !isRouteName(notifyRoute) || keepTextDays !== 90 || !record(limits) ||
+      Object.entries(limits).some(([key, value]) => !Object.hasOwn(defaultLimits, key) || !positive(value))) {
+    throw new InputError('请检查发送开关、触发档位、传输、抄送路由和限额。')
+  }
+  const rules = bots.map((rule) => {
+    const { bot, chats, actions, perHour = 5 } = rule ?? {}
+    if (!isOrcaBot(bot) || Object.keys(rule).some((key) => !['bot', 'chats', 'actions', 'perHour'].includes(key)) ||
+        !Array.isArray(chats) || !chats.length || !chats.every(isChatId) || !positive(perHour) ||
+        !Array.isArray(actions) || !actions.length || !actions.every((item) => ['send', 'reply', 'mention-bot'].includes(item))) {
+      throw new InputError('发送白名单需要 bot、群编号、允许的动作和有效的每小时限额。')
+    }
+    return { bot, chats, actions, perHour }
+  })
+  return { enabled, trigger, transport, bots: rules, notifyRoute, limits: { ...defaultLimits, ...limits }, keepTextDays }
+}
+
+export function sendingEnabled(config) {
+  return config.send.enabled && config.plugins.some(({ enabled, options }) => enabled && options.send)
 }
 
 export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
@@ -143,6 +173,7 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   if (botSource && plugins.some(({ enabled }) => enabled)) throw new InputError('网页插件仅支持 lark-cli 用户来源。')
   return {
     plugins,
+    send: configureSend(config.send),
     ...(botSource && { botSource }),
     update: { enabled: update.enabled ?? false, channel, registry },
     routes: configureRoutes(config, override),

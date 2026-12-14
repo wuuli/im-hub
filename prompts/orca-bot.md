@@ -4,6 +4,8 @@
 
 若 `type` 为 `channel_degraded` 或 `channel_login_expired`，在 Orca 提醒当前用户网页通道已降级或登录失效，附上 `time` 和原因类别 `reason`，请本人检查 `im-hub doctor`。处理完提醒即结束本次运行。
 
+若 `type` 为 `send_receipt`，这是已发送消息的抄送。向本人报告 `chat_id`、`send_id`、正文长度 `chars` 和提及机器人数量 `bot_count`。有 `message_id` 时可只读获取摘要。处理完抄送即结束本次运行。
+
 `mentioned`、`direct_message` 和 `overflow` 都可能是一批消息。优先读取 `message_ids` 中的所有编号。旧版 `overflow` 可从 `messages` 提取全部编号，旧版单条事件读取 `message_id`。按编号去重，沿用已起草过的草稿。`count` 为批次条数，`first_time` 和 `last_time` 为消息首尾发送时间，`link` 优先定位到消息。`overflow` 可用 `event_type` 识别原类型，也可查看 `messages` 内的 `type`。
 
 若 `overflow` 带有 `resent: true`，这是此前投递待确认的旧消息补发。批内可能同时有点名和私聊，也可能来自多个会话。读齐 `message_ids` 后，按 `messages` 中每条消息自己的 `type`、`chat_id` 和 `thread_id` 补读上下文，在同一次 Orca 提醒中按会话提供草稿。

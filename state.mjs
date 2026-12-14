@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createSubscriptionStore, matchingSubscription, subscriptionSchema } from './subscriptions.mjs'
+import { createSendStore, sendSchema } from './send-store.mjs'
 
 export const HOUR_MS = 3_600_000
 export const VERIFY_DELAY_MS = 60_000
@@ -86,6 +87,7 @@ function prepareSchema(db) {
       );
       CREATE TABLE IF NOT EXISTS followed_topics (topic TEXT PRIMARY KEY, seen_at_ms INTEGER NOT NULL);
       ${subscriptionSchema}
+      ${sendSchema}
     `)
     if (!db.prepare('PRAGMA table_info(verification_batches)').all().some(({ name }) => name === 'review_until_ms')) {
       db.exec(`ALTER TABLE verification_batches ADD COLUMN review_until_ms INTEGER;
@@ -312,6 +314,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
       })
     },
     subscriptions,
+    sends: createSendStore(db, transaction, Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sends'").get())),
     admit(events, time, checkpoints, matchRoutes, queuedAt = null, subscriptionCheckpoints = []) {
       const see = db.prepare('INSERT OR IGNORE INTO seen_messages (source, message_id) VALUES (?, ?)')
       const insert = db.prepare(`
