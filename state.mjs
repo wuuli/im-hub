@@ -329,6 +329,20 @@ export function openState(directory, writable = false, acquireLock = writable) {
     },
     get,
     set,
+    queueBotBackfill(profile, start, end) {
+      return transaction(db, () => {
+        const identity = get('identity')
+        if (identity && (identity.type !== 'lark-bot' || identity.profile !== profile)) {
+          throw new StateError('回补请求与本地机器人身份不匹配。')
+        }
+        const previous = get('botBackfill')
+        if (previous?.status === 'pending') {
+          if (previous.profile === profile && previous.start === start && previous.end === end) return
+          throw new StateError('已有回补正在排队或执行，请用 status 查看。')
+        }
+        set('botBackfill', { profile, start, end, status: 'pending' })
+      })
+    },
     update(key, change) {
       return transaction(db, () => {
         const next = change(get(key))

@@ -88,10 +88,20 @@ export function findLarkEntry(configuredEntry) {
   return entry
 }
 
-export function terminate(child) {
+export function terminate(child, { consumer = false } = {}) {
   if (!child.pid || child.exitCode !== null) return
   try {
-    if (WINDOWS) {
+    if (WINDOWS && consumer) {
+      // The shared bus can be a detached grandchild. Never use taskkill /T on a consumer.
+      const command = `Get-CimInstance Win32_Process -Filter "ParentProcessId=$env:HUB_CONSUMER_PARENT AND Name='lark-cli.exe'" |
+        Where-Object { $_.CommandLine -match '\\bevent\\s+consume\\b' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`
+      spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+        timeout: 5000, stdio: 'ignore', windowsHide: true,
+        env: { ...process.env, HUB_CONSUMER_PARENT: String(child.pid) }
+      })
+      child.kill()
+    } else if (WINDOWS) {
       const taskkill = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
       spawnSync(taskkill, ['/pid', String(child.pid), '/t', '/f'], {
         timeout: 5_000, stdio: 'ignore', windowsHide: true
@@ -285,6 +295,17 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
         ...(data ? ['--data', JSON.stringify(data)] : []), '--jq', jq], requestSignal)
     },
     identity,
+    async eventStatus(requestSignal) {
+      if (!bot || !profile) throw new LarkError('事件总线探测需要明确的机器人 profile。', 'invalid')
+      const result = await command('event.status', ['event', 'status', '--current', '--json'], requestSignal)
+      const app = result.apps?.[0]
+      if (!Array.isArray(result.apps) || result.apps.length !== 1 ||
+          !['running', 'not_running', 'orphan'].includes(app?.status) ||
+          (app.consumers != null && !Array.isArray(app.consumers))) {
+        throw new LarkError('无法识别事件总线状态。', 'invalid')
+      }
+      return { running: app.status === 'running', consumers: app.consumers ?? [] }
+    },
     async botIdentity() {
       const reply = await api('bot.info', 'GET', '/open-apis/bot/v3/info', {
         params: {}, jq: '{ok, identity, open_id: (.data.open_id // .data.bot.open_id // .bot.open_id)}'
