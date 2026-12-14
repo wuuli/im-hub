@@ -48,7 +48,15 @@ test('bindings need one matching position and exact milliseconds, current accoun
   lark.latestMetadata = () => ({ ...latest, create_time: '1700000000' })
   await assert.rejects(bindings.bind(chatId), /mapping/)
   assert.deepEqual(store.get('bindings'), original)
-  await assert.rejects(webReader({ call: () => ({ hasMore: true, chats: [] }) }).search('fixture'), /mapping/)
+  await assert.rejects(webReader({ call: () => ({ hasMore: true, results: [] }) }).search('fixture'), /mapping/)
+  const gateway = { call: (op, input) => {
+    if (op === 'search') {
+      assert.equal(input.header.query, 'fixture')
+      return { results: [{ type: 3, id: '1' }, { type: 3, id: '2' }] }
+    }
+    return { chats: { 1: { id: '1', name: 'fixture' }, 2: { id: '2', name: 'other' } } }
+  } }
+  assert.deepEqual(await webReader(gateway).search('fixture'), ['1'])
 })
 
 test('a failed 24-hour check removes the binding and requires a new explicit bind', async () => {

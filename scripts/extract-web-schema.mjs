@@ -137,6 +137,10 @@ export function extractSchema(sources, date = new Date().toISOString().slice(0, 
     return name
   }
   for (const name of ['Frame', 'Packet', 'PushMessagesRequest']) names[name] = include(name)
+  for (const name of ['TextProperty', 'AtProperty']) {
+    const nested = [...declarations.keys()].filter((key) => key.endsWith(`.RichTextElement.${name}`))
+    names[name] = include(nested.length === 1 ? nested[0] : name)
+  }
   if (pushes.has(6) && resolveName(pushes.get(6)) !== names.PushMessagesRequest) throw new Error('unexpected push type')
   if (!pushes.has(134)) throw new Error('missing batch notification')
   names.BatchCopy = include(pushes.get(134))

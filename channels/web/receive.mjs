@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { isChatId, isOpenId } from '../../lark.mjs'
 import { WebError } from './auth.mjs'
 
@@ -24,9 +25,15 @@ export function matchingPosition(messages, id, { position, time }) {
 export function webReader(gateway) {
   return {
     async search(name) {
-      const result = await gateway.call('search', { query: name })
-      if (result.hasMore || !result.chats) mismatch()
-      return Object.values(result.chats).filter((chat) => chat.name === name).map((chat) => chat.id)
+      const result = await gateway.call('search', { header: { query: name, locale: 'zh_CN', sessionSeqId: 1,
+        searchSession: randomUUID(), searchContext: { sourceKey: 'messenger', tagName: 'SMART_SEARCH',
+          entityItems: [{ type: 3, filter: { groupChatFilter: { includeOuterTenant: true } } }] } } })
+      if (result.hasMore || !Array.isArray(result.results)) mismatch()
+      const chatIds = [...new Set(result.results.filter((item) => item.type === 3).map((item) => item.id))]
+      if (!chatIds.length || chatIds.length > 10 || !chatIds.every(internalId)) mismatch()
+      const { chats } = await gateway.call('chats', { chatIds })
+      if (chatIds.some((id) => chats?.[id]?.id !== id)) mismatch()
+      return chatIds.filter((id) => chats[id].name === name)
     },
     async positions(chatId, positions) {
       const result = await gateway.call('byPosition', { chatId, positions })
@@ -94,7 +101,7 @@ export function createReceiver({ store, userId, watched, hint, now = Date.now })
       const chatId = byId.get(id)
       const type = message.chatType ?? push.chats?.[id]?.type
       let matched = false
-      if (message.isAtMe === true) {
+      if (message.isAtMe === true || push.messagesAtMe?.[message.id] === true) {
         hint('mentioned')
         pending.push({ time, chatId, sentAt: Number(message.createTime) })
         if (pending.length > 256) pending.shift()

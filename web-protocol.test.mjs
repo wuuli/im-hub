@@ -24,6 +24,8 @@ function registry() {
     Frame: message({ seqid: 'uint64', logid: 'uint64', service: 'int32', method: 'int32', headers: many('Header'),
       payloadEncoding: 'string', payloadType: 'string', payload: 'bytes' }),
     Header: message({ key: 'string', value: 'string' }),
+    TextProperty: message({ content: 'string' }),
+    AtProperty: message({ content: 'string', userId: 'string' }),
     Packet: message({ sid: 'string', payloadType: 'int32', cmd: 'int32', status: 'int32', payload: 'bytes', cid: 'string' }),
     PushMessagesRequest: message({ flag: 'bool' }),
     Batch: message({ messageIds: many('string') }),

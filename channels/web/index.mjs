@@ -11,9 +11,24 @@ import { readSchema } from './schema.mjs'
 import { createGateway, trafficGuard } from './gateway.mjs'
 import { listen } from './connection.mjs'
 import { channelHealth, createBindings, createReceiver, webReader } from './receive.mjs'
+import { createTransport } from './transport.mjs'
 
 export { credentialStore }
 export const apiVersion = 1
+export const transports = {
+  web(context) {
+    if (!context.enabled || !context.options?.send) return
+    try {
+      const client = webClient(context, true)
+      const account = createAccountClient({ signal: context.signal, fetcher: context.fetcher,
+        check: client.guard.check, trip: client.guard.stop })
+      return createTransport({ ...client, lark: context.lark, now: context.now,
+        verifyUser: () => account.userId(client.credentials) })
+    } catch (error) {
+      throw new InputError(messages[error.kind] ?? messages.storage)
+    }
+  }
+}
 
 const messages = {
   auth: '网页登录失效或未完成，请检查后重新扫码。',
@@ -145,6 +160,7 @@ export function webClient(context, writable = false) {
   if (!credentials) throw new WebError('auth')
   const guard = trafficGuard(store, credentials, signal, now)
   guard.check()
+  if (store.get('identity') !== identityHash(credentials.userId)) guard.stop('identity')
   const gateway = createGateway({ schema, credentials, guard, signal, fetcher, writable })
   const reader = webReader(gateway)
   const bindings = createBindings({ store, reader, guard, now, lark: context.lark })
@@ -179,6 +195,7 @@ async function receiveOnce(context) {
     const schema = context.schema ?? readSchema()
     if (!schema) return notify('channel_degraded', 'protocol')
     const guard = trafficGuard(store, credentials, scoped, now)
+    if (store.get('identity') !== identityHash(credentials.userId)) guard.stop('identity')
     const gateway = createGateway({ schema, credentials, guard, signal: scoped, fetcher })
     const receiver = createReceiver({ ...context, store, userId: credentials.userId })
     context.observeMentions?.(receiver.mention)

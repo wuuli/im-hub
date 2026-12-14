@@ -158,7 +158,7 @@ async function copyOwner(row, config, signal) {
 
 async function webTransport(config, context) {
   const { active } = await loadChannels(config.plugins)
-  return active[0]?.plugin.transports?.web(context)
+  return active[0]?.plugin.transports?.web({ ...context, options: active[0].options, enabled: config.send.enabled })
 }
 
 function checkedResult(result) {
@@ -226,7 +226,7 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
     const lark = larkClient(config, signal)
     const recall = args.action === 'recall'
     async function prepare(row) {
-      const client = await transport(config, { root, signal, state, lark })
+      const client = await transport(config, { root, signal, state, lark, now })
       if (typeof client?.[recall ? 'recall' : 'send'] !== 'function') throw new InputError('网页传输暂不可用。')
       await verifyIdentity(state, lark, row)
       signal.throwIfAborted()
