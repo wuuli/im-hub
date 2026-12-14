@@ -127,15 +127,21 @@ function accepted(reply, sessionId, requestId) {
 }
 
 const sessionHandle = /^orca_session_id:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i
+const runHandle = /^run:(run_[a-zA-Z0-9_-]{1,128})$/
 
 // `orchestration send --full --json` echoes the stored message; its recipient handle names the chat it landed in.
 function handedOff(reply, requestId, expectedChat, delivery) {
   if (reply?.ok !== true || !reply.result || typeof reply.result !== 'object') return
   const message = reply.result.message ?? reply.result.receipt?.message
-  const chat = typeof message?.to_handle === 'string' && message.to_handle.match(sessionHandle)?.[1].toLowerCase()
-  if (expectedChat && chat !== expectedChat) return
+  const handle = typeof message?.to_handle === 'string' ? message.to_handle : ''
+  const chat = handle.match(sessionHandle)?.[1].toLowerCase()
+  // A bot chat that coordinates a Run takes its mail in that Run's mailbox, so Orca names the Run, not the chat.
+  // Orca's CLI cannot map a Run back to its chat; this trusts that an accepted send landed in the chat it named.
+  const run = !chat && expectedChat ? handle.match(runHandle)?.[1] : undefined
+  const viaRun = Boolean(run) && message.run_id === run
+  if (expectedChat && chat !== expectedChat && !viaRun) return
   return { status: 'accepted', requestId, delivery: delivery ?? (expectedChat ? 'conversation_chat' : 'conversation_new_chat'),
-    ...(chat && { orcaSessionId: chat }),
+    ...(chat && { orcaSessionId: chat }), ...(viaRun && { orcaSessionId: expectedChat, orcaRunId: run }),
     ...(typeof message?.id === 'string' && /^msg_[a-zA-Z0-9_-]{1,128}$/.test(message.id) && { messageId: message.id }) }
 }
 
