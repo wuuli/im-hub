@@ -103,9 +103,9 @@ lark-twin 的协议层 `larkx/protocol/` 来自 LarkAgentX。两边的生成 sch
 #### 命令与接口
 
 ```
-im-hub send --reply-to <om_父消息> [--in-thread] [--mention-bot <ou_编号或机器人名>]...
+im-hub send --reply-to <om_父消息> [--in-thread] [--mention-bot <ou_编号或机器人名>]... [--mention-user <成员编号>]...
             [--text <正文> | --text-file -] [--transport web] --request-key <调用方唯一键>
-im-hub send --chat <oc_编号> [--mention-bot ...] [--text ... | --text-file -] --request-key <...>
+im-hub send --chat <oc_编号> [--mention-bot ...] [--mention-user ...] [--text ... | --text-file -] --request-key <...>
 im-hub send confirm <发送编号>
 im-hub send recall <发送编号>
 im-hub sends [--limit N]
@@ -113,7 +113,8 @@ im-hub sends show <发送编号>
 ```
 
 - **在某条消息的话题里回复**：`--reply-to` 填父消息的 `om_` 编号，`--in-thread` 表示回进话题。话题群里的回复必然在话题内：web 传输按协议不带该标记。
-- **@ 机器人**：只能通过 `--mention-bot` 指定。发送前用 `im +chat-members-list --as user` 拉出群里的机器人名单（每群缓存 1 小时），核对目标确实是该群里的机器人。正文里出现 `<at`、`@所有人` 或指向真人的提及时直接拒绝，防止调用方通过正文注入 @。只有 @、没有正文也允许。
+- **@ 机器人**：通过 `--mention-bot` 指定。发送前用 `im +chat-members-list --as user` 核对群内机器人名单（普通规则每群缓存 1 小时，指定唯一机器人时实时核对）。允许只有提及、没有文字的消息。正文中的原始 `<at` 标签和全员提及一律拒绝。
+- **@ 真人**：用 `--mention-user` 或 MCP 的 `mention_user` 指定群成员。只要提及真人，即使同时提及机器人，也必须逐条由本人确认。闸门实时核对群成员身份，确认时重新核对去向和被提及对象，桌面预览展示正文、姓名和编号。正文里无法分类的 `@` 作为普通文字保留，也需本人确认。只有机器人提及或没有提及的请求，按已批准的白名单规则处理。禁止真人提及的特定规则仍直接拒绝。
 - **MCP 工具 `send`**：只有在 bot 可调用模式开启时才出现在工具列表里，参数与 CLI 相同。`confirm` 和 `recall` 不提供 MCP 版本。
 - **返回 JSON**：`{send_id, status, transport, chat_id, parent_id, message_id}`。`status` 取值为 `pending_confirm`、`sent`、`failed`、`unknown` 之一。
 
@@ -135,7 +136,7 @@ im-hub sends show <发送编号>
 
 - **只能本人手动触发（`trigger: "owner"`）**：
   1. 任何调用方（包括本人和 bot）执行 `send` 后，只生成一条 `pending_confirm` 记录，并输出预览。
-  2. 本人执行 `send confirm`，确认在桌面弹出的原生对话框里完成：Windows 用 PowerShell 消息框。对话框显示去向、父消息摘要、正文和被 @ 的机器人，本人点「发送」后才真正发出。
+  2. 本人执行 `send confirm`，Windows 用 PowerShell 显示桌面对话框。对话框显示去向、父消息摘要、正文和全部被提及对象，本人点「发送」后才真正发出。
   3. 待确认记录 30 分钟后过期。
   4. 这道确认只能防止误操作和无人值守时发出。调用方和本人是同一个系统用户，所以它不算安全隔离。
 - **bot 可调用（`trigger: "bots"`）**：
@@ -145,6 +146,33 @@ im-hub sends show <发送编号>
   - 不在白名单里的 bot，调用结果按「只能本人手动触发」处理，生成待确认记录。
   - 允许按需配置多个 bot，分别设置群与动作的组合。动作包括发新消息、回复和提及机器人，提及机器人需同时获准发新消息或回复。
 
+#### 首批白名单
+
+首批仅授权 Orca bot「运营组组长」在一个指定话题群的已有话题内回复。每次回复只能包含一个 AT 元素，指向该群的指定机器人。符合规则时直接发出，免逐条确认。飞书助理部署时将下列占位符替换为本机实例的真实配置，`notifyRoute` 指向本人的抄送路由。
+
+```json
+{
+  "send": {
+    "enabled": true,
+    "trigger": "bots",
+    "transport": "web",
+    "notifyRoute": "<本人的路由>",
+    "bots": [{
+      "bot": "bot:运营组组长",
+      "chats": ["<指定话题群编号>"],
+      "actions": ["reply", "mention-bot"],
+      "threadReplyOnly": true,
+      "onlyMentionBot": "<指定机器人的开放平台编号>",
+      "perHour": 5
+    }]
+  }
+}
+```
+
+调用须提供 `--reply-to` 和 `--in-thread`。闸门验证父消息所属群以及已有话题编号，实时核对该群的机器人名单，并以解析出的编号匹配 `onlyMentionBot`。缺少提及、多个提及、其他机器人、附加文字和新话题均拒绝。同一 bot 在同一群的多条规则共同遵守这些限制。
+
+新增 bot、群或动作须由账号本人批准。IM Hub 以本人身份发送时跳过「拉机器人入群」检查。群成员核对用于确认被提及对象的身份。
+
 #### 留痕
 
 状态库新增 `sends` 表，每次发送一行，记录以下字段：
@@ -153,7 +181,7 @@ im-hub sends show <发送编号>
 - 执行者：Orca bot ID，或者本机账号的稳定化名（与 `reconcile` 的做法相同）。
 - 触发档位、传输方式。
 - 去向：`oc_` 编号、父消息 `om_` 编号、话题编号、是否回进话题。
-- 被 @ 的机器人。
+- 分别记录被提及的机器人和真人。
 - 原文和原文的 SHA-256。
 - 状态、返回的 `om_` 编号；web 传输另记内部消息 ID 和 `cid`。
 - 错误类别，以及创建、确认、发出的时间。
@@ -181,6 +209,7 @@ im-hub sends show <发送编号>
   1. 从官方成员列表里拿到机器人的名字。
   2. 在已绑定群最近 200 条网页消息里，找类型为机器人、名字相同的发送人或被 @ 对象。
   3. 找不到时提示本人先让该机器人在群里出现一次。
+- **真人 ID**：发送前须核对已确认成员与网页端账号的唯一对应关系。映射缺失、有歧义或身份改变时拒绝发送。
 - **回填 `om_` 编号**：发送成功后，用 `+threads-messages-list` 找到 2 分钟内本人发的、正文哈希相同的那条消息，把它的 `om_` 编号写回审计记录。
 - **待验证的前提**：开放平台的 `message_position` 和网页端的 position 是否同一套编号，目前只是推断，要在真号验证中确认。如果不是，会话绑定和父消息映射都要改为按发送时间加发送人匹配，可靠性会下降。
 

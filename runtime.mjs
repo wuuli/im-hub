@@ -31,6 +31,7 @@ const maxUnexpectedRounds = 5
 class PollFailureLimitError extends Error {}
 const usage = `用法：
   node cli.mjs --once [--dry-run [--since 时间]] | run | status | doctor [--json]
+  node cli.mjs web login | web logout | web reset
   node cli.mjs set-webhook --from-clipboard [--clear-clipboard] [--automation-id UUID] [--route 名称 [--types 类型,...] [--chats 群编号,...]]
   node cli.mjs set-automation --route 名称 --automation-id UUID
   node cli.mjs test-delivery --route 名称
@@ -43,6 +44,9 @@ const usage = `用法：
 export const operationNames = ['wake', 'sub', 'unsub', 'subs', 'inbox', 'read', 'context', 'doctor', 'status', 'find-chat', 'ack-update', 'reconcile']
 
 export function readArgs(args) {
+  if (args.length === 2 && args[0] === 'web' && ['login', 'logout', 'reset'].includes(args[1])) {
+    return { command: 'web', action: args[1] }
+  }
   const send = parseSendArgs(args)
   if (send) return send
   if (args.length === 3 && args[0] === 'test-delivery' && args[1] === '--route' && isRouteName(args[2])) {
@@ -169,6 +173,15 @@ async function main(argv, signal) {
   const { command, dryRun, since, scheduled } = args
   if (command === '--help' || command === '-h') {
     console.log(usage)
+    return
+  }
+  if (command === 'web') {
+    if (args.action === 'login') {
+      const config = configure(readLocalConfig(root) ?? {})
+      if (!config.plugins.some(({ enabled }) => enabled)) throw new InputError('请先启用内置 web 插件。')
+    }
+    const { manageAccount } = await import('./channels/web/index.mjs')
+    console.log(await manageAccount(args.action, { root, signal }))
     return
   }
   // test-delivery and mark write outside the hub, so they stay CLI-only and are not MCP tools.
@@ -391,7 +404,7 @@ async function main(argv, signal) {
       }
     }
     const loops = [poll(), ...active.map((entry) => runChannel(entry, {
-      signal: runSignal, state, lark, log, hint: wakePoll.hint, notify
+      root, signal: runSignal, state, lark, log, hint: wakePoll.hint, notify
     })), ...routes.map(deliver), ...routes.filter(({ automationId, orca }) => automationId || orca).map(verify),
       ...(checker.listen ? [checker.listen()] : writable ? [wake()] : [])]
     try {

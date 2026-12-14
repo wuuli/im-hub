@@ -7,7 +7,7 @@ export const sendSchema = `
     send_id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
     actor TEXT NOT NULL, trigger TEXT NOT NULL, transport TEXT NOT NULL,
     owner_id TEXT NOT NULL, app_id TEXT, chat_id TEXT NOT NULL, parent_id TEXT, thread_id TEXT,
-    in_thread INTEGER NOT NULL, bots TEXT NOT NULL, text TEXT, text_hash TEXT NOT NULL,
+    in_thread INTEGER NOT NULL, bots TEXT NOT NULL, users TEXT NOT NULL DEFAULT '[]', text TEXT, text_hash TEXT NOT NULL,
     status TEXT NOT NULL, reason TEXT, cid TEXT UNIQUE, internal_id TEXT, message_id TEXT,
     created_at INTEGER NOT NULL, confirmed_at INTEGER, attempted_at INTEGER, sent_at INTEGER,
     copy_status TEXT, recall_status TEXT, recalled_at INTEGER
@@ -17,7 +17,7 @@ export const sendSchema = `
 `
 
 function decode(row) {
-  return row && { ...row, bots: JSON.parse(row.bots), in_thread: Boolean(row.in_thread) }
+  return row && { ...row, bots: JSON.parse(row.bots), users: JSON.parse(row.users ?? '[]'), in_thread: Boolean(row.in_thread) }
 }
 
 export function createSendStore(db, transaction, present) {
@@ -29,10 +29,10 @@ export function createSendStore(db, transaction, present) {
       count(*) FILTER (WHERE attempted_at > ?) AS minute,
       count(*) FILTER (WHERE chat_id = ?) AS chat,
       count(*) FILTER (WHERE actor = ? AND trigger = 'bots') AS bot,
-      count(*) FILTER (WHERE chat_id = ? AND parent_id IS ? AND text_hash = ? AND bots = ?
+      count(*) FILTER (WHERE chat_id = ? AND parent_id IS ? AND text_hash = ? AND bots = ? AND users = ?
         AND attempted_at > ?) AS duplicate
       FROM sends WHERE attempted_at > ?`).get(now - 60_000, row.chat_id, row.actor,
-      row.chat_id, row.parent_id, row.text_hash, JSON.stringify(row.bots), now - 600_000, now - hour)
+      row.chat_id, row.parent_id, row.text_hash, JSON.stringify(row.bots), JSON.stringify(row.users), now - 600_000, now - hour)
     if (counts.duplicate) return 'duplicate'
     if ((counts.last !== null && now - counts.last < 5000) || counts.minute >= limits.perMinute ||
         counts.total >= limits.perHour || counts.chat >= limits.perChatPerHour ||
@@ -56,11 +56,11 @@ export function createSendStore(db, transaction, present) {
   function insert(request, now) {
     const id = randomUUID()
     db.prepare(`INSERT INTO sends (send_id, request_key, fingerprint, actor, trigger, transport, owner_id, app_id,
-      chat_id, parent_id, thread_id, in_thread, bots, text, text_hash, status, created_at)
-      VALUES (?, ?, ?, ?, ?, 'web', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirm', ?)
+      chat_id, parent_id, thread_id, in_thread, bots, users, text, text_hash, status, created_at)
+      VALUES (?, ?, ?, ?, ?, 'web', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirm', ?)
       ON CONFLICT(request_key) DO NOTHING`).run(id, request.key, request.fingerprint, request.actor, request.trigger,
       request.ownerId, request.appId, request.chatId, request.parentId, request.threadId, Number(request.inThread),
-      JSON.stringify(request.bots), request.text, request.textHash, now)
+      JSON.stringify(request.bots), JSON.stringify(request.users), request.text, request.textHash, now)
     return id
   }
 

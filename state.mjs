@@ -89,6 +89,9 @@ function prepareSchema(db) {
       ${subscriptionSchema}
       ${sendSchema}
     `)
+    if (!db.prepare('PRAGMA table_info(sends)').all().some(({ name }) => name === 'users')) {
+      db.exec("ALTER TABLE sends ADD COLUMN users TEXT NOT NULL DEFAULT '[]'")
+    }
     if (!db.prepare('PRAGMA table_info(verification_batches)').all().some(({ name }) => name === 'review_until_ms')) {
       db.exec(`ALTER TABLE verification_batches ADD COLUMN review_until_ms INTEGER;
         UPDATE verification_batches SET review_until_ms = next_check_ms + ${HOUR_MS} WHERE status='failed' AND resent=1;`)
@@ -168,6 +171,10 @@ export function lockRunner(directory) {
 
 export function lockConfiguration(directory) {
   return lockDatabase(directory, 'config.sqlite', '配置正在更新，请稍后重试。', 5000)
+}
+
+export function lockWebAccount(directory) {
+  return lockDatabase(directory, 'web-account.sqlite', '网页账号正在更新，请稍后重试。')
 }
 
 export function openState(directory, writable = false, acquireLock = writable) {
