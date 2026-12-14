@@ -21,6 +21,9 @@ function fakeOrca() {
   const open = new Map([[home, { home: true }], [inbox, {}]])
   const sends = []
   const replies = new Map()
+  // Chats that coordinate a Run, and chats whose mail Orca records against another handle.
+  const runs = new Map()
+  const handles = new Map()
   let failNext
   const value = (args, flag) => {
     const inline = args.find((arg) => arg.startsWith(`--${flag}=`))
@@ -45,12 +48,15 @@ function fakeOrca() {
     }
     // Without --chat a handoff lands in the Home chat.
     const chat = send.chat ?? home
-    const stdout = JSON.stringify({ ok: true, result: { message: { id: `msg_${sends.length}`, to_handle: `orca_session_id:${chat}` } } })
+    const run = runs.get(chat)
+    const message = { id: `msg_${sends.length}`, run_id: run ?? 'run_unbound',
+      to_handle: handles.get(chat) ?? (run ? `run:${run}` : `orca_session_id:${chat}`) }
+    const stdout = JSON.stringify({ ok: true, result: { message } })
     replies.set(send.requestId, stdout)
     if (failure === 'timeout') throw Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM', stdout: '' })
     return { stdout }
   }
-  return { invoke, sends, open, failNext: (kind) => { failNext = kind } }
+  return { invoke, sends, open, runs, handles, failNext: (kind) => { failNext = kind } }
 }
 
 function fakeFeishu() {
@@ -169,6 +175,39 @@ test('a lost reply from the inbox chat is replayed, not sent to Home', async () 
   assert.equal(replayed.ok, true)
   assert.equal(replayed.receipt.orcaSessionId, inbox)
   assert.deepEqual(orca.sends.map(({ chat, requestId }) => [chat, requestId]), [[inbox, input.requestId], [inbox, input.requestId]])
+})
+
+test('an inbox chat coordinating a Run takes its mail in the Run mailbox and still counts as delivered', async () => {
+  const orca = fakeOrca()
+  orca.runs.set(inbox, 'run_cca31edd4b68')
+  const { post, replay } = delivery(orca)
+  let input
+  const result = await post({ type: 'bot_mentioned' }, [mention({ message_id: 'om_a1', thread_id: 'omt_a' })], (value) => { input = value })
+  assert.equal(result.ok, true)
+  assert.deepEqual([result.receipt.orcaSessionId, result.receipt.orcaRunId, result.receipt.delivery, result.receipt.messageId],
+    [inbox, 'run_cca31edd4b68', 'inbox_chat', 'msg_1'])
+  const replayed = await replay(JSON.parse(JSON.stringify(input)), input.requestId)
+  assert.equal(replayed.ok, true)
+  assert.equal(replayed.receipt.orcaRunId, 'run_cca31edd4b68')
+  assert.equal(orca.sends.length, 2)
+
+  // Home coordinating a Run is the same case, once the inbox chat is closed.
+  orca.open.delete(inbox)
+  orca.runs.set(home, 'run_home')
+  const fallback = await delivery(orca).post({ type: 'bot_direct_message' }, [{ type: 'bot_direct_message', chat_id: 'oc_p2p',
+    message_id: 'om_d1', sender_open_id: 'ou_bob', time: '2026-12-13T08:05:00.000Z' }])
+  assert.deepEqual([fallback.ok, fallback.receipt.orcaSessionId, fallback.receipt.orcaRunId], [true, home, 'run_home'])
+})
+
+test('mail Orca records against another chat or an unrelated Run is not sent again', async () => {
+  for (const handle of [`orca_session_id:${home}`, 'run:run_other']) {
+    const orca = fakeOrca()
+    orca.handles.set(inbox, handle)
+    const result = await delivery(orca).post({ type: 'bot_mentioned' }, [mention({ message_id: 'om_a1', thread_id: 'omt_a' })])
+    assert.deepEqual([result.ok, result.refused, result.landed], [false, true, true], handle)
+    assert.match(result.reason, /与目标不符/)
+    assert.equal(orca.sends.length, 1, handle)
+  }
 })
 
 test('the inbox check passes while the chat is open and status notices keep Home', async () => {
