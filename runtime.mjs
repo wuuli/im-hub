@@ -16,6 +16,7 @@ import { addChat, parseChat, removeChat, setAutomation, setWebhook } from './set
 import { parseSubscriptionArgs, subscriptionUsage } from './subscription-cli.mjs'
 import { createSubscriptionOrca, wakeSubscriptions } from './subscription-orca.mjs'
 import { markUsage, parseMarkArgs } from './status-reactions.mjs'
+import { createPollWake, loadChannels, runChannel } from './channels.mjs'
 
 const isoTime = (time) => new Date(time).toISOString()
 import { StateError } from './state.mjs'
@@ -321,16 +322,20 @@ async function main(argv, signal) {
       return
     }
     const gate = deliveryGate()
+    const { active, checks } = await loadChannels(writable ? config.plugins : [])
+    for (const check of checks) if (!check.ok) log(check.next)
+    const wakePoll = createPollWake(runSignal)
+    const notify = (payload) => gate.deliver(() => checker.notify(payload))
     let switched = false
     async function poll() {
       const intervalMs = source ? heartbeatMs : config.intervalSeconds * 1000
       let consecutive = 0
       while (!runSignal.aborted) {
         const started = Date.now()
-        let interval = intervalMs
+        let loginExpired = false
         try {
           if (source) source.heartbeat()
-          else if ((await checker.poll()).loginExpired) interval = expiredLoginInterval
+          else loginExpired = Boolean((await checker.poll()).loginExpired)
           consecutive = 0
         } catch (error) {
           runSignal.throwIfAborted()
@@ -353,7 +358,9 @@ async function main(argv, signal) {
           runtime.abort()
           return
         }
-        await sleep(Math.max(0, started + interval - Date.now()), undefined, { signal: runSignal })
+        const interval = loginExpired ? expiredLoginInterval : intervalMs
+        if (active.length) await wakePoll.wait(started, interval, loginExpired)
+        else await sleep(Math.max(0, started + interval - Date.now()), undefined, { signal: runSignal })
       }
     }
     async function deliver(route) {
@@ -375,7 +382,9 @@ async function main(argv, signal) {
         await sleep(1000, undefined, { signal: runSignal })
       }
     }
-    const loops = [poll(), ...routes.map(deliver), ...routes.filter(({ automationId, orca }) => automationId || orca).map(verify),
+    const loops = [poll(), ...active.map((entry) => runChannel(entry, {
+      signal: runSignal, state, lark, log, hint: wakePoll.hint, notify
+    })), ...routes.map(deliver), ...routes.filter(({ automationId, orca }) => automationId || orca).map(verify),
       ...(checker.listen ? [checker.listen()] : writable ? [wake()] : [])]
     try {
       await Promise.all(loops)

@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { isMessageId } from './lark.mjs'
+import { CHANNEL_EVENTS, channelNoticeId } from './routes.mjs'
 
 const execute = promisify(execFile)
 const HISTORY_TIMEOUT_MS = 35_000
@@ -34,6 +35,9 @@ function eventIds(event) {
   try { payload = JSON.parse(event.text) } catch { return null }
   if (payload?.type === 'login_expired' && Number.isFinite(Date.parse(payload.time))) {
     return { ids: [`login_expired:${payload.time}`], complete: true }
+  }
+  if (CHANNEL_EVENTS.includes(payload?.type) && payload.channel === 'web' && Number.isFinite(Date.parse(payload.time))) {
+    return { ids: [channelNoticeId(payload)], complete: true }
   }
   const ids = payload?.message_ids ?? payload?.messages?.map?.((message) => message?.message_id) ??
     [payload?.message_id]

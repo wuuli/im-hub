@@ -11,6 +11,7 @@ import { manifest, packageRoot, updateRecord, versionPattern } from './installat
 import { resultSummary } from './updates.mjs'
 import { orcaSendWaker } from './wakers/orca-send/index.mjs'
 import { findOrcaEntry } from './orca-history.mjs'
+import { checkChannels } from './channels.mjs'
 
 export function verificationSummary({ pending = 0, held = 0, resent = 0, resentUnconfirmed = 0, resendFailed = 0 } = {}) {
   return `待核实 ${pending} 条，保留为合并补投 ${held} 条，核实后已补投 ${resent} 条，` +
@@ -88,6 +89,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
 
   add('config', 'config.local.json', Boolean(configPresent && config), !config ? '请修正本地 JSON 配置。' :
     !configPresent ? '复制自动化卡片地址后运行 set-webhook --from-clipboard 创建。' : '配置存在且可读。')
+  if (config) checks.push(...await checkChannels(config.plugins, { signal, platform, now }))
 
   if (!config?.routes.length) {
     add('webhook', 'Webhook 路由', false, config ? '请配置至少一条路由。' : '请先修正本地 JSON 配置。')
