@@ -299,6 +299,10 @@ export function openState(directory, writable = false, acquireLock = writable) {
         return next
       })
     },
+    botDirectChats() {
+      return db.prepare(`SELECT DISTINCT json_extract(payload, '$.chat_id') AS chat
+        FROM messages WHERE json_extract(payload, '$.type') = 'bot_direct_message'`).all().map(({ chat }) => chat)
+    },
     has: (id, source = 'feishu') => Boolean(selectMessage.get(qualifiedSeen ? `${source}:${id}` : id)),
     close() {
       try {

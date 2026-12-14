@@ -4,6 +4,7 @@ import { notificationEvent } from './message.mjs'
 import { createOrcaDelivery, checkOrcaTarget, ORCA_SENDER } from './orca-delivery.mjs'
 import { configureRoutes } from './routes.mjs'
 import { COMMENT_EVENT_KEY, commentMessage } from './sources/lark-bot/comments.mjs'
+import { cardMessage } from './sources/lark-bot/cards.mjs'
 
 const signal = new AbortController().signal
 const botId = '11111111-2222-3333-4444-555555555555'
@@ -103,6 +104,17 @@ function delivery(orca, logs = []) {
 const comment = () => notificationEvent(commentMessage({ type: COMMENT_EVENT_KEY, event_id: 'ev_1', timestamp: '1700000000123',
   file_token: 'doxFakeDoc', file_type: 'docx', comment_id: 'c1', reply_id: 'r1', notice_type: 'add_comment', is_mentioned: true,
   from_open_id: 'ou_carol', from_user_type: 'user' }, { ownerId: 'ou_bot' }))
+
+test('a callback reaches the fixed inbox with the actor, card ID and quoted value', async () => {
+  const orca = fakeOrca()
+  const event = notificationEvent(cardMessage({ type: 'card.action.trigger', chat_id: 'oc_topic', event_id: 'click',
+    timestamp: '1700000000123', operator_id: 'ou_testOperator', message_id: 'om_testCard', action_tag: 'button',
+    action_value: '{"choice":"accept"}', token: 'private' }, { ownerId: 'ou_bot' }, {}))
+  const result = await delivery(orca).post(event, [event])
+  assert.equal(result.receipt.orcaSessionId, inbox)
+  assert.match(orca.sends[0].body, /om_testCard[\s\S]*ou_testOperator[\s\S]*\n> .*accept/)
+  assert.doesNotMatch(orca.sends[0].body, /private/)
+})
 
 test('a fixed inbox chat is a UUID and excludes a pinned chat or per-conversation chats', () => {
   const [route] = configureRoutes({ routes: [{ name: 'inbox', orcaBot: bot, orcaInboxChat: inbox.toUpperCase() }] })

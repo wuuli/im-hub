@@ -85,7 +85,7 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
     const source = Array.isArray(config.sources) && config.sources.length === 1 && config.sources[0]
     const bot = source?.type === 'lark-bot'
     const keys = bot ? ['id', 'type', 'profile', 'allowedChats', 'includeDirect', 'followTopics', 'ackReaction',
-      'doneReaction', 'docComments'] : ['id', 'type', 'profile']
+      'doneReaction', 'docComments', 'cardActions'] : ['id', 'type', 'profile']
     if (!source || source.id !== 'feishu' || (!bot && source.type !== 'lark-cli') ||
         Object.keys(source).some((key) => !keys.includes(key)) ||
         (source.profile !== undefined && typeof source.profile !== 'string') ||
@@ -116,6 +116,9 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
       }
       if (source.docComments !== undefined && typeof source.docComments !== 'boolean') {
         throw new InputError('docComments 必须是布尔值。')
+      }
+      if (source.cardActions !== undefined && typeof source.cardActions !== 'boolean') {
+        throw new InputError('cardActions 必须是布尔值。')
       }
       if (config.watchChats?.length) throw new InputError('lark-bot 不支持 watchChats，请用 allowedChats 限定群聊。')
       botSource = { ...source, ackReaction: reaction === true ? DEFAULT_ACK_REACTION : reaction || undefined,

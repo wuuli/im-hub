@@ -102,7 +102,7 @@ export async function doctor(options) {
     const age = schema && now() - Date.parse(schema.date)
     checks.push({ id: 'web_schema', item: '网页协议快照', severity: 'warning',
       ok: Boolean(schema && age >= 0 && age <= 60 * 86_400_000),
-      next: schema ? `快照日期 ${schema.date}。` : '缺少完整快照，请维护者从网页 JS 生成并核验。' })
+      next: schema ? `快照日期 ${schema.date}。` : '协议表缺失或不兼容，请核对安装包。' })
   }
   let credentials
   try {

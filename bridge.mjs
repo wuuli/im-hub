@@ -29,7 +29,7 @@ function pendingBatches(rows, { quietMs, maxWaitMs, maxMessages }, account) {
     const message = hubMessage(row.event, account)
     const { kind, conversation, source } = message
     const update = kind === 'watched' || kind === 'thread_update'
-    const key = JSON.stringify([source, kind, conversation.parent, conversation.id])
+    const key = JSON.stringify([source, kind, conversation.parent, conversation.id, message.card?.card_message_id])
     if (!groups.has(key)) groups.set(key, { key, rows: [], update })
     groups.get(key).rows.push({ ...row, message })
   }
@@ -42,6 +42,14 @@ function pendingBatches(rows, { quietMs, maxWaitMs, maxMessages }, account) {
   }
   return [...groups.values()].sort((left, right) => left.dueAt - right.dueAt ||
     Number(left.update) - Number(right.update))
+}
+
+// Callback values belong to the local Orca delivery, including when a webhook retries.
+function publicEvent(event) {
+  if (event.type !== 'bot_card_action') return event
+  const metadata = { ...event }
+  delete metadata.action
+  return metadata
 }
 
 function notificationPayload(events, overflow) {
@@ -160,7 +168,7 @@ export function createChecker({
         const quotaBatch = !update && canAggregate && (remaining === 1 || deferred)
         const size = quotaBatch && !route.orca ? MAX_BATCH : limits.maxMessages
         const events = rows.slice(0, size).map(({ message }) => message)
-        const wire = events.map(notificationEvent)
+        const wire = events.map((message) => publicEvent(notificationEvent(message)))
         const payload = update ? updatePayload(wire) : notificationPayload(wire, quotaBatch || (canAggregate && events.length > 1))
         const limit = !update && canAggregate && !quotaBatch ? HOUR_LIMIT - 1 : HOUR_LIMIT
         active.set(key, tryDelivery(route, events, payload, quotaBatch, limit, update, deadline)
@@ -210,7 +218,7 @@ export function createChecker({
       if (orcaEnabled) state.settleInterruptedOrca()
       for (const { name, automationId } of routes) {
         if (automationId) state.adoptInterrupted(name, automationId, now(), (event) =>
-          event.type === 'chat_update' || event.type === 'thread_update' ? updatePayload([event]) : event)
+          event.type === 'chat_update' || event.type === 'thread_update' ? updatePayload([event]) : publicEvent(event))
       }
     }
   }

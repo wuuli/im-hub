@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { isChatId, isOpenId } from '../../lark.mjs'
 import { WebError } from './auth.mjs'
 
@@ -5,6 +6,8 @@ const day = 86_400_000
 export const internalId = (id) => typeof id === 'string' && /^[1-9]\d{0,19}$/.test(id)
 export const validBinding = (row, time) => row && internalId(row.id) && time >= row.at && time - row.at < day
 export const mismatch = () => { throw new WebError('mapping') }
+const sentTime = (message) => Number(message.createTimeMs ?? message.createTime)
+export const removed = (message) => message.isRemoved || message.status === 2 || message.deleted
 
 export function reference(message, chatId) {
   const position = Number(message?.message_position)
@@ -15,7 +18,7 @@ export function reference(message, chatId) {
 
 export function matchingPosition(messages, id, { position, time }) {
   const matches = messages.filter((message) => message.chatId === id && Number(message.position) === position)
-  if (matches.length !== 1 || Number(matches[0].createTime) !== time || matches[0].deleted) return
+  if (matches.length !== 1 || sentTime(matches[0]) !== time || removed(matches[0])) return
   return matches[0]
 }
 
@@ -24,9 +27,17 @@ export function matchingPosition(messages, id, { position, time }) {
 export function webReader(gateway) {
   return {
     async search(name) {
-      const result = await gateway.call('search', { query: name })
-      if (result.hasMore || !result.chats) mismatch()
-      return Object.values(result.chats).filter((chat) => chat.name === name).map((chat) => chat.id)
+      const result = await gateway.call('search', { header: { query: name, locale: 'zh_CN', sessionSeqId: 1,
+        searchSession: randomUUID(), searchContext: { sourceKey: 'messenger', tagName: 'SMART_SEARCH',
+          entityItems: [{ type: 3 }], commonFilter: { includeOuterTenant: true } } } })
+      const { header, results, failedEntityInfos, partialFailureEntities } = result
+      if (!header || header.hasMore || header.errorCode || header.invokeAbnormalNotice ||
+          failedEntityInfos?.length || partialFailureEntities?.length || !Array.isArray(results)) mismatch()
+      const chatIds = [...new Set(results.filter((item) => item.type === 3).map((item) => item.id))]
+      if (!chatIds.length || chatIds.length > 10 || !chatIds.every(internalId)) mismatch()
+      const { chats } = await gateway.call('chats', { chatIds })
+      if (chatIds.some((id) => chats?.[id]?.id !== id)) mismatch()
+      return chatIds.filter((id) => chats[id].name === name)
     },
     async positions(chatId, positions) {
       const result = await gateway.call('byPosition', { chatId, positions })
@@ -90,13 +101,13 @@ export function createReceiver({ store, userId, watched, hint, now = Date.now })
     let ignored = 0
     for (const message of Object.values(push.messages ?? {})) {
       const id = message.chatId
-      if (!internalId(id) || message.deleted) continue
+      if (!internalId(id) || removed(message)) continue
       const chatId = byId.get(id)
       const type = message.chatType ?? push.chats?.[id]?.type
       let matched = false
-      if (message.isAtMe === true) {
+      if (push.messagesAtMe?.[message.id] === true) {
         hint('mentioned')
-        pending.push({ time, chatId, sentAt: Number(message.createTime) })
+        pending.push({ time, chatId, sentAt: sentTime(message) })
         if (pending.length > 256) pending.shift()
         matched = true
       }
