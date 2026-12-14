@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { notificationEvent } from './message.mjs'
+import { createOrcaDelivery, checkOrcaTarget, ORCA_SENDER } from './orca-delivery.mjs'
+import { configureRoutes } from './routes.mjs'
+import { COMMENT_EVENT_KEY, commentMessage } from './sources/lark-bot/comments.mjs'
+
+const signal = new AbortController().signal
+const botId = '11111111-2222-3333-4444-555555555555'
+const bot = `bot:${botId}`
+const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+const home = uuid(1)
+const inbox = uuid(2)
+const target = { bot, inbox }
+const topicGroup = { name: 'Review Group', topic: true, known: true }
+
+const mention = (fields) => ({ type: 'bot_mentioned', chat_id: 'oc_topic', sender_open_id: 'ou_alice',
+  time: '2026-12-13T08:00:00.000Z', message_link: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_topic', ...fields })
+
+function fakeOrca() {
+  const open = new Map([[home, { home: true }], [inbox, {}]])
+  const sends = []
+  const replies = new Map()
+  let failNext
+  const value = (args, flag) => {
+    const inline = args.find((arg) => arg.startsWith(`--${flag}=`))
+    if (inline) return inline.slice(flag.length + 3)
+    return args.includes(`--${flag}`) ? args[args.indexOf(`--${flag}`) + 1] : undefined
+  }
+  async function invoke(entry, args) {
+    if (args[0] === 'bot') {
+      assert.equal(value(args, 'bot'), botId)
+      const chats = [...open].map(([id, row]) => ({ id, ...row }))
+      return { stdout: JSON.stringify({ ok: true, result: { chats } }) }
+    }
+    assert.deepEqual(args.slice(0, 2), ['orchestration', 'send'])
+    const send = { to: value(args, 'to'), chat: value(args, 'chat'), type: value(args, 'type'), from: value(args, 'from'),
+      subject: value(args, 'subject'), body: value(args, 'body'), requestId: value(args, 'retry-request') }
+    sends.push(send)
+    if (replies.has(send.requestId)) return { stdout: replies.get(send.requestId) }
+    const failure = failNext
+    failNext = undefined
+    if (failure === 'refuse' || (send.chat && !open.has(send.chat))) {
+      throw Object.assign(new Error('refused'), { code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'invalid_argument' } }) })
+    }
+    // Without --chat a handoff lands in the Home chat.
+    const chat = send.chat ?? home
+    const stdout = JSON.stringify({ ok: true, result: { message: { id: `msg_${sends.length}`, to_handle: `orca_session_id:${chat}` } } })
+    replies.set(send.requestId, stdout)
+    if (failure === 'timeout') throw Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM', stdout: '' })
+    return { stdout }
+  }
+  return { invoke, sends, open, failNext: (kind) => { failNext = kind } }
+}
+
+function fakeFeishu() {
+  const messages = new Map()
+  const add = (id, text, name = 'Alice') => messages.set(id, { message_id: id, msg_type: 'text', content: JSON.stringify({ text }),
+    sender: { id: 'ou_x', name }, message_app_link: `https://applink.feishu.cn/client/message/link/open?token=${id}` })
+  add('om_a1', 'please look at MR 42')
+  add('om_a2', 'a follow-up without a mention')
+  add('om_d1', 'hello in private', 'Bob')
+  return {
+    readMessages: async (ids) => ids.map((id) => messages.get(id)).filter(Boolean),
+    readChat: async (chatId) => chatId === 'oc_topic' ? topicGroup : null
+  }
+}
+
+const readComment = async (event) => ({ title: 'Design doc', url: 'https://example.feishu.cn/docx/doxFakeDoc', quote: 'q',
+  whole: false, text: 'comment body', time: event.time, author: { id: event.sender_open_id, name: 'Carol' }, problems: [] })
+
+let requestIds = 0
+function delivery(orca, logs = []) {
+  const feishu = fakeFeishu()
+  return createOrcaDelivery({ entry: 'orca', target, signal, timeout: 4000, invoke: orca.invoke,
+    readMessages: feishu.readMessages, readChat: feishu.readChat, readComment, log: (line) => logs.push(line),
+    newRequestId: () => `aaaaaaaa-bbbb-4ccc-8ddd-${String(++requestIds).padStart(12, '0')}` })
+}
+
+const comment = () => notificationEvent(commentMessage({ type: COMMENT_EVENT_KEY, event_id: 'ev_1', timestamp: '1700000000123',
+  file_token: 'doxFakeDoc', file_type: 'docx', comment_id: 'c1', reply_id: 'r1', notice_type: 'add_comment', is_mentioned: true,
+  from_open_id: 'ou_carol', from_user_type: 'user' }, { ownerId: 'ou_bot' }))
+
+test('a fixed inbox chat is a UUID and excludes a pinned chat or per-conversation chats', () => {
+  const [route] = configureRoutes({ routes: [{ name: 'inbox', orcaBot: bot, orcaInboxChat: inbox.toUpperCase() }] })
+  assert.equal(route.error, undefined)
+  assert.deepEqual(route.orca, { bot, chat: undefined, inbox })
+  const [invalid] = configureRoutes({ routes: [{ name: 'inbox', orcaBot: bot, orcaInboxChat: 'new' }] })
+  assert.match(invalid.error, /orcaInboxChat/)
+  const [pinned] = configureRoutes({ routes: [{ name: 'inbox', orcaBot: bot, orcaInboxChat: inbox, orcaChat: home }] })
+  assert.match(pinned.error, /orcaInboxChat/)
+  const [split] = configureRoutes({ routes: [{ name: 'inbox', orcaBot: bot, orcaInboxChat: inbox, orcaChatPerConversation: true }] })
+  assert.match(split.error, /orcaInboxChat/)
+})
+
+test('mentions, topic follow-ups, direct messages and doc comments all hand off to the inbox chat', async () => {
+  const orca = fakeOrca()
+  const { post } = delivery(orca)
+  const persisted = []
+  const persist = (input) => persisted.push(input)
+
+  const mentioned = await post({ type: 'bot_mentioned' }, [mention({ message_id: 'om_a1', thread_id: 'omt_a' })], persist)
+  const followed = await post({ type: 'bot_topic_reply' }, [mention({ type: 'bot_topic_reply', message_id: 'om_a2',
+    thread_id: 'omt_a', root_id: 'om_a1' })], persist)
+  const direct = await post({ type: 'bot_direct_message' }, [{ type: 'bot_direct_message', chat_id: 'oc_p2p', message_id: 'om_d1',
+    sender_open_id: 'ou_bob', time: '2026-12-13T08:05:00.000Z' }], persist)
+  const commented = await post({ type: 'bot_doc_comment' }, [comment()], persist)
+
+  for (const result of [mentioned, followed, direct, commented]) {
+    assert.equal(result.ok, true)
+    assert.equal(result.receipt.orcaSessionId, inbox)
+    assert.equal(result.receipt.delivery, 'inbox_chat')
+  }
+  assert.equal(orca.sends.length, 4)
+  for (const send of orca.sends) {
+    assert.deepEqual([send.to, send.chat, send.type, send.from], [bot, inbox, 'handoff', ORCA_SENDER])
+  }
+  assert.deepEqual(orca.sends.map(({ subject }) => subject),
+    ['Review Group · MR !42', 'Review Group · MR !42', '私聊 · Bob', 'Design doc · 文档评论'])
+  assert.match(orca.sends[0].body, /发送人 Alice\n时间 2026-12-13T08:00:00.000Z\n原消息链接 https:\/\/applink.feishu.cn\/.*om_a1/)
+  assert.match(orca.sends[1].body, /时间 2026-12-13T08:00:00.000Z\n话题跟帖 thread_id omt_a\n原消息链接 /)
+  assert.match(orca.sends[3].body, /文档链接 https:\/\/example.feishu.cn\/docx\/doxFakeDoc\n/)
+  assert.match(orca.sends[3].body, /评论 id c1\n/)
+  // The request ID is stored before each send, so a restart replays rather than repeats it.
+  assert.deepEqual(persisted.map(({ requestId }) => requestId), orca.sends.map(({ requestId }) => requestId))
+})
+
+test('a closed inbox chat hands off to Home without opening a chat', async () => {
+  const orca = fakeOrca()
+  orca.open.delete(inbox)
+  const logs = []
+  const result = await delivery(orca, logs).post({ type: 'bot_mentioned' }, [mention({ message_id: 'om_a1', thread_id: 'omt_a' })])
+  assert.equal(result.ok, true)
+  assert.equal(result.receipt.orcaSessionId, home)
+  assert.equal(result.receipt.delivery, 'home_chat')
+  assert.equal(orca.sends.length, 1)
+  assert.equal(orca.sends[0].chat, undefined)
+  assert.equal(orca.sends[0].type, 'handoff')
+  assert.equal(orca.sends[0].subject, 'Review Group · MR !42')
+  assert.match(logs.join('\n'), /改投 Home/)
+  assert.equal(await checkOrcaTarget('orca', target, signal, orca.invoke), '固定收件 Orca 会话不可用，投递将改投 Home 会话。')
+})
+
+test('a send the inbox chat refuses is handed off to Home under a new request', async () => {
+  const orca = fakeOrca()
+  orca.failNext('refuse')
+  const persisted = []
+  const result = await delivery(orca).post({ type: 'bot_direct_message' }, [{ type: 'bot_direct_message', chat_id: 'oc_p2p',
+    message_id: 'om_d1', sender_open_id: 'ou_bob', time: '2026-12-13T08:05:00.000Z' }], (input) => persisted.push(input))
+  assert.equal(result.ok, true)
+  assert.equal(result.receipt.orcaSessionId, home)
+  assert.deepEqual(orca.sends.map(({ chat }) => chat), [inbox, undefined])
+  assert.deepEqual(persisted.map(({ chat }) => chat), [inbox, 'home'])
+  assert.notEqual(persisted[0].requestId, persisted[1].requestId)
+  assert.equal(orca.sends[1].requestId, persisted[1].requestId)
+  assert.equal(orca.sends[1].subject, '私聊 · Bob')
+})
+
+test('a lost reply from the inbox chat is replayed, not sent to Home', async () => {
+  const orca = fakeOrca()
+  const { post, replay } = delivery(orca)
+  let input
+  orca.failNext('timeout')
+  const lost = await post({ type: 'bot_mentioned' }, [mention({ message_id: 'om_a1', thread_id: 'omt_a' })], (value) => { input = value })
+  assert.equal(lost.ok, false)
+  assert.equal(lost.requestId, input.requestId)
+  assert.equal(orca.sends.length, 1)
+  const replayed = await replay(JSON.parse(JSON.stringify(input)), lost.requestId)
+  assert.equal(replayed.ok, true)
+  assert.equal(replayed.receipt.orcaSessionId, inbox)
+  assert.deepEqual(orca.sends.map(({ chat, requestId }) => [chat, requestId]), [[inbox, input.requestId], [inbox, input.requestId]])
+})
+
+test('the inbox check passes while the chat is open and status notices keep Home', async () => {
+  const orca = fakeOrca()
+  assert.equal(await checkOrcaTarget('orca', target, signal, orca.invoke), undefined)
+  orca.open.delete(inbox)
+  orca.open.delete(home)
+  assert.match(await checkOrcaTarget('orca', target, signal, orca.invoke), /无法确定/)
+
+  const calls = []
+  const invoke = async (entry, args) => {
+    calls.push(args[0])
+    if (args[0] === 'bot') return { stdout: JSON.stringify({ ok: true, result: { chats: [{ id: home, home: true }, { id: inbox }] } }) }
+    const id = args[args.indexOf('--id') + 1].split(':')[1]
+    const receipt = { orcaSessionId: id, requestId: uuid(10), delivery: 'admitted_queued' }
+    return { stdout: JSON.stringify({ ok: true, result: { status: 'accepted', receipt } }) }
+  }
+  const result = await delivery({ invoke }).post({ type: 'delivery_test' }, [])
+  assert.equal(result.ok, true)
+  assert.equal(result.receipt.orcaSessionId, home)
+  assert.deepEqual(calls, ['bot', 'agent'])
+})

@@ -46,6 +46,12 @@ export async function checkOrcaTarget(entry, target, signal, invoke = execute) {
       await openChats(entry, target.bot, localOptions(signal, 10_000), invoke)
       return
     }
+    if (target.inbox) {
+      const rows = await openChats(entry, target.bot, localOptions(signal, 10_000), invoke)
+      if (rows.some(({ id }) => id.toLowerCase() === target.inbox)) return
+      return rows.filter(({ home }) => home === true).length === 1 ? '固定收件 Orca 会话不可用，投递将改投 Home 会话。' :
+        '固定收件 Orca 会话不可用，也无法确定目标 Orca bot 当前唯一的 Home 会话。'
+    }
     if (!await resolveSession(entry, target, localOptions(signal, 10_000), invoke)) {
       return target.chat ? '目标 Orca 会话不可用。' : '无法确定目标 Orca bot 当前唯一的 Home 会话。'
     }
@@ -123,18 +129,19 @@ function accepted(reply, sessionId, requestId) {
 const sessionHandle = /^orca_session_id:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i
 
 // `orchestration send --full --json` echoes the stored message; its recipient handle names the chat it landed in.
-function handedOff(reply, requestId, expectedChat) {
+function handedOff(reply, requestId, expectedChat, delivery) {
   if (reply?.ok !== true || !reply.result || typeof reply.result !== 'object') return
   const message = reply.result.message ?? reply.result.receipt?.message
   const chat = typeof message?.to_handle === 'string' && message.to_handle.match(sessionHandle)?.[1].toLowerCase()
   if (expectedChat && chat !== expectedChat) return
-  return { status: 'accepted', requestId, delivery: expectedChat ? 'conversation_chat' : 'conversation_new_chat',
+  return { status: 'accepted', requestId, delivery: delivery ?? (expectedChat ? 'conversation_chat' : 'conversation_new_chat'),
     ...(chat && { orcaSessionId: chat }),
     ...(typeof message?.id === 'string' && /^msg_[a-zA-Z0-9_-]{1,128}$/.test(message.id) && { messageId: message.id }) }
 }
 
 const CHAT_INFO_TTL_MS = 30 * 60_000
 const CHAT_INFO_RETRY_MS = 60_000
+const HOME = 'home'
 export const ORCA_SENDER = 'im-hub'
 
 function createConversationDelivery({ entry, target, readMessages, readComment, readChat, conversations, signal, timeout, invoke,
@@ -166,14 +173,18 @@ function createConversationDelivery({ entry, target, readMessages, readComment, 
     return value
   }
 
-  async function listOpen() {
-    return new Set((await openChats(entry, target.bot, localOptions(signal, timeout), invoke)).map(({ id }) => id.toLowerCase()))
+  const openRows = () => openChats(entry, target.bot, localOptions(signal, timeout), invoke)
+  const listOpen = async () => new Set((await openRows()).map(({ id }) => id.toLowerCase()))
+  const homeChat = (rows) => {
+    const homes = rows.filter(({ home }) => home === true)
+    return homes.length === 1 ? homes[0].id.toLowerCase() : undefined
   }
 
-  async function handoff({ chat, subject, text }, requestId) {
+  async function handoff({ chat, home, subject, text }, requestId) {
     // The request ID is chosen here, so a lost reply can be replayed with it and never sends twice.
-    const args = ['orchestration', 'send', '--to', target.bot, '--chat', chat, '--type', 'handoff', '--from', ORCA_SENDER,
-      `--subject=${subject}`, `--body=${text}`, '--retry-request', requestId, ...localJson, '--full']
+    // Without --chat Orca lands the handoff in the bot's Home chat.
+    const args = ['orchestration', 'send', '--to', target.bot, ...(chat === HOME ? [] : ['--chat', chat]), '--type', 'handoff',
+      '--from', ORCA_SENDER, `--subject=${subject}`, `--body=${text}`, '--retry-request', requestId, ...localJson, '--full']
     let stdout
     try {
       ({ stdout } = await invoke(entry, args, localOptions(signal, sendTimeout)))
@@ -186,14 +197,29 @@ function createConversationDelivery({ entry, target, readMessages, readComment, 
       return { ok: false, refused: true, reason: 'Orca 未接受投递。' }
     }
     const reply = parseReply(stdout)
-    const receipt = handedOff(reply, requestId, chat === 'new' ? undefined : chat)
+    const expected = chat === 'new' ? undefined : chat === HOME ? home : chat
+    const delivery = chat === HOME ? 'home_chat' : chat === target.inbox ? 'inbox_chat' : undefined
+    const receipt = handedOff(reply, requestId, expected, delivery)
     if (receipt) return { ok: true, receipt }
-    if (reply?.ok === true) return { ok: false, refused: true, reason: 'Orca 回执中的会话与目标不符。' }
+    // Orca stored the message somewhere else: sending it again elsewhere would deliver it twice.
+    if (reply?.ok === true) return { ok: false, refused: true, landed: true, reason: 'Orca 回执中的会话与目标不符。' }
     return { ok: false, requestId, reason: 'Orca 未返回可核实的回执，按原请求编号重放核实。' }
   }
 
   async function settle(input, requestId, persist) {
     let result = await handoff(input, requestId)
+    if (target.inbox) {
+      if (!result.ok && result.refused && !result.landed && input.chat !== HOME) {
+        // The inbox chat took no mail, whether Orca closed it or refused this send: Home takes it, never a new chat.
+        let home
+        try { home = homeChat(await openRows()) } catch { signal.throwIfAborted() }
+        const fallback = { ...input, chat: HOME, ...(home && { home }), requestId: newRequestId() }
+        persist?.(fallback)
+        log?.('固定收件 Orca 会话未接受投递，改投 Home 会话。')
+        result = await handoff(fallback, fallback.requestId)
+      }
+      return result
+    }
     if (!result.ok && result.refused && input.chat !== 'new') {
       // A chat Orca closed takes no mail: continue the conversation in a new chat.
       let open
@@ -232,16 +258,26 @@ function createConversationDelivery({ entry, target, readMessages, readComment, 
   }
 
   async function deliver({ text, ...fields }, persist) {
-    let open
+    let rows
     try {
-      open = await listOpen()
+      rows = await openRows()
     } catch {
       signal.throwIfAborted()
       return { ok: false, reason: '无法查询目标 Orca 会话。' }
     }
+    const open = new Set(rows.map(({ id }) => id.toLowerCase()))
+    const base = { mode: 'conversation', ...fields, text }
+    if (target.inbox) {
+      // Every conversation shares one inbox chat; a closed inbox sends straight to Home.
+      const home = open.has(target.inbox) ? undefined : homeChat(rows)
+      if (!open.has(target.inbox)) log?.('固定收件 Orca 会话不可用，改投 Home 会话。')
+      const input = { ...base, chat: open.has(target.inbox) ? target.inbox : HOME, ...(home && { home }),
+        requestId: newRequestId() }
+      persist?.(input)
+      return settle(input, input.requestId, persist)
+    }
     const { key, link } = fields
     const known = conversations.get(key)
-    const base = { mode: 'conversation', ...fields, text }
     if (known && open.has(known)) {
       const input = { ...base, chat: known, requestId: newRequestId() }
       persist?.(input)
@@ -310,7 +346,8 @@ export const ORCA_BATCH_LIMIT = 10
 
 export function createOrcaDelivery({ entry, target, readMessages, readComment, signal, timeout, invoke = execute,
   sendTimeout = 75_000, readChat, conversations, newRequestId = randomUUID, now = Date.now, log }) {
-  const perConversation = target.perConversation && conversations && createConversationDelivery({
+  // A fixed inbox chat keeps no per-conversation mapping; per-conversation chats need one.
+  const perConversation = (target.inbox || (target.perConversation && conversations)) && createConversationDelivery({
     entry, target, readMessages, readComment, readChat, conversations, signal, timeout, invoke, sendTimeout, newRequestId, now, log })
   async function send({ sessionId, text }, requestId) {
     // Orca generates the ID on the initial CLI call. Its replay flag can only recover that existing request.
@@ -370,7 +407,7 @@ export function createOrcaDelivery({ entry, target, readMessages, readComment, s
     },
     replay: (input, requestId) => input?.mode === 'conversation' ?
       perConversation ? perConversation.replay(input, requestId) :
-        Promise.resolve({ ok: false, reason: '按会话分 chat 已关闭，无法重放此投递。' }) :
+        Promise.resolve({ ok: false, reason: '按会话 handoff 投递已关闭，无法重放此投递。' }) :
       send(input, requestId)
   }
 }

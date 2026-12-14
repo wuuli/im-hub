@@ -96,7 +96,8 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
     if (route.orca) {
       const problem = route.error ?? await makeOrcaWaker({ entry: findOrcaEntry(config.orcaEntry), target: route.orca, signal }).check(route.orca)
       add('orca_target', `Orca bot 路由 ${route.name}`, !problem, problem ??
-        (route.orca.chat ? '本机 Orca CLI 和指定会话可用。' : '本机 Orca CLI 可用，已解析当前 Home 会话。'))
+        (route.orca.chat ? '本机 Orca CLI 和指定会话可用。' : route.orca.inbox ? '本机 Orca CLI 和固定收件会话可用。' :
+          route.orca.perConversation ? '本机 Orca CLI 可用，已读取会话列表。' : '本机 Orca CLI 可用，已解析当前 Home 会话。'))
     } else {
       const problem = checkWebhookTarget(route)
       add('webhook', `Webhook 路由 ${route.name}`, !problem, problem ?? '地址格式有效。')

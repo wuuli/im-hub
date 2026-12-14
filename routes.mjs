@@ -35,9 +35,9 @@ export function configureRoutes(config, override) {
   }
   return entries.map((entry, index) => {
     const { name, types, chats, automationId, orcaBot, orcaChat, includeOwnWatchedMessages,
-      orcaChatPerConversation } = entry ?? {}
+      orcaChatPerConversation, orcaInboxChat } = entry ?? {}
     const orca = orcaBot !== undefined || orcaChat !== undefined || includeOwnWatchedMessages !== undefined ||
-      orcaChatPerConversation !== undefined
+      orcaChatPerConversation !== undefined || orcaInboxChat !== undefined
     const validName = isRouteName(name)
     const validTypes = types === undefined || (Array.isArray(types) && types.every((type) => EVENT_TYPES.includes(type)))
     const validChats = chats === undefined || (Array.isArray(chats) && chats.every(isChatId))
@@ -59,6 +59,10 @@ export function configureRoutes(config, override) {
         error = 'orcaChatPerConversation 必须是布尔值。'
       } else if (orcaChatPerConversation === true && orcaChat !== undefined) {
         error = 'orcaChatPerConversation 不能与 orcaChat 同时配置。'
+      } else if (orcaInboxChat !== undefined && !isAutomationId(orcaInboxChat)) {
+        error = 'orcaInboxChat 必须是 Orca 会话的 UUID。'
+      } else if (orcaInboxChat !== undefined && (orcaChat !== undefined || orcaChatPerConversation === true)) {
+        error = 'orcaInboxChat 不能与 orcaChat 或 orcaChatPerConversation 同时配置。'
       }
     }
     else if (automationId !== undefined && !isAutomationId(automationId)) error = 'automationId 必须是 Orca 自动化的 UUID。'
@@ -68,7 +72,8 @@ export function configureRoutes(config, override) {
     return {
       name: validName ? name : `（第 ${index + 1} 条）`, webhookUrl, error,
       ...(orca && { orca: { bot: orcaBot, chat: isAutomationId(orcaChat) ? orcaChat.toLowerCase() : undefined,
-        ...(orcaChatPerConversation === true && { perConversation: true }) },
+        ...(orcaChatPerConversation === true && { perConversation: true }),
+        ...(isAutomationId(orcaInboxChat) && { inbox: orcaInboxChat.toLowerCase() }) },
         includeOwnWatchedMessages: includeOwnWatchedMessages === true }),
       ...(!orca && canVerify && isAutomationId(automationId) && { automationId: automationId.toLowerCase() }),
       types: validTypes ? types && [...new Set(types)] : null,
