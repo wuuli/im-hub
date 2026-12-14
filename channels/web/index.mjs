@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { channelStore } from '../../channels.mjs'
 import { InputError } from '../../config.mjs'
 import { confirmOwner } from '../../send-cli.mjs'
@@ -9,6 +10,7 @@ import { credentialStore } from './secrets.mjs'
 import { readSchema } from './schema.mjs'
 import { createGateway, trafficGuard } from './gateway.mjs'
 import { listen } from './connection.mjs'
+import { channelHealth, createBindings, createReceiver, webReader } from './receive.mjs'
 
 export { credentialStore }
 export const apiVersion = 1
@@ -16,7 +18,8 @@ export const apiVersion = 1
 const messages = {
   auth: '网页登录失效或未完成，请检查后重新扫码。',
   network: '网页服务暂时不可用，请检查网络。',
-  protocol: '网页登录响应无法识别。',
+  protocol: '网页协议快照缺失或响应无法识别。',
+  mapping: '群绑定失败，请检查群名、最新消息位置及发送时间，确保只有一个匹配。',
   identity: '网页账号发生变化，通道已熔断。请核实账号。',
   rate: '网页服务触发限速，通道已熔断。',
   breaker: '网页通道已熔断，请本人核查后执行 im-hub web reset。',
@@ -67,6 +70,7 @@ export async function manageAccount(action, options) {
       if (!await confirm('恢复网页通道流量。请先核查账号、设备和熔断原因。')) return '已取消恢复。'
       signal.throwIfAborted()
       for (const key of ['decode', 'reconnect', 'rejected']) store.set(key, null)
+      store.set('resetAt', Date.now())
       store.set('breaker', null)
       return '网页通道熔断已解除。'
     }
@@ -119,6 +123,7 @@ export async function doctor(options) {
         try { channelStore(writable, 'web', 'account').set(key, value) } finally { writable.close() }
       }
     }
+    checks.push(channelHealth(metadata, now(), options.options?.receive))
     const access = accountAccess(metadata, options)
     access.check()
     if (!credentials) return checks
@@ -130,16 +135,43 @@ export async function doctor(options) {
   return checks
 }
 
-export async function start(context) {
-  const { options, notify, signal, secrets, kv, platform = process.platform, fetcher, now = Date.now } = context
-  if (!options.receive) return
-  if (platform !== 'win32') return notify('channel_degraded', 'unsupported')
+export function webClient(context, writable = false) {
+  const { root, state, signal, now = Date.now, platform = process.platform, secrets = credentialStore(root),
+    schema = readSchema(), fetcher } = context
+  if (platform !== 'win32') throw new WebError('storage')
+  if (!schema) throw new WebError('protocol')
+  const store = channelStore(state, 'web', 'account')
+  const credentials = secrets.read()
+  if (!credentials) throw new WebError('auth')
+  const guard = trafficGuard(store, credentials, signal, now)
+  guard.check()
+  const gateway = createGateway({ schema, credentials, guard, signal, fetcher, writable })
+  const reader = webReader(gateway)
+  const bindings = createBindings({ store, reader, guard, now, lark: context.lark })
+  return { credentials, gateway, guard, bindings, reader }
+}
+
+export async function bindChat(chatId, context) {
+  const state = openState(join(context.root, '.bridge'), true, false)
+  try {
+    const { bindings } = webClient({ ...context, state })
+    await bindings.bind(chatId)
+    return '已绑定网页会话。'
+  } catch (error) {
+    throw new InputError(messages[error.kind] ?? messages.mapping)
+  } finally { state.close() }
+}
+
+async function receiveOnce(context) {
+  const { notify, signal, secrets, kv, fetcher, now = Date.now } = context
   const store = kv('account')
   const controller = new AbortController()
   const scoped = AbortSignal.any([signal, controller.signal])
   const { client, check } = accountAccess(store, { signal: scoped, fetcher, now })
   const status = (value) => store.set('connection', { status: value, at: now() })
   let watch
+  let review
+  let reviewing
   try {
     check()
     const credentials = secrets.read()
@@ -148,13 +180,22 @@ export async function start(context) {
     if (!schema) return notify('channel_degraded', 'protocol')
     const guard = trafficGuard(store, credentials, scoped, now)
     const gateway = createGateway({ schema, credentials, guard, signal: scoped, fetcher })
+    const receiver = createReceiver({ ...context, store, userId: credentials.userId })
+    context.observeMentions?.(receiver.mention)
+    const bindings = createBindings({ store, guard, reader: webReader(gateway), now, lark: context.lark })
+    review = setInterval(() => {
+      if (reviewing || scoped.aborted) return
+      reviewing = bindings.verifyNext().catch(() => {
+        if (!scoped.aborted) context.log?.('mapping')
+      }).finally(() => { reviewing = undefined })
+    }, 60_000)
     watch = setInterval(() => {
       try { guard.check() } catch { controller.abort() }
     }, 1000)
     const onMessages = async (messages) => {
       guard.check()
       store.set('lastPush', now())
-      await context.onMessages?.(messages)
+      receiver.receive(messages)
     }
     await listen({ schema, credentials, guard, gateway, signal: scoped, now, account: client, status, onMessages,
       openSocket: context.openSocket })
@@ -165,7 +206,25 @@ export async function start(context) {
     return notify(reason === 'auth' ? 'channel_login_expired' : 'channel_degraded', reason)
   } finally {
     clearInterval(watch)
+    clearInterval(review)
     controller.abort()
+    await reviewing
     status('disconnected')
+  }
+}
+
+export async function start(context) {
+  const { options, notify, signal, platform = process.platform, kv, pause = sleep } = context
+  if (!options.receive && !options.send) return
+  if (platform !== 'win32') return notify('channel_degraded', 'unsupported')
+  const store = kv('account')
+  const revision = () => JSON.stringify([store.get('generation'), store.get('breaker'), store.get('resetAt')])
+  while (!signal.aborted) {
+    const before = revision()
+    if (options.receive) await receiveOnce(context)
+    else if (store.get('breaker')) await notify('channel_degraded', store.get('breaker').reason)
+    if (!context.observeMentions) return
+    const waiting = store.get('breaker') ? revision() : before
+    while (!signal.aborted && waiting === revision()) await pause(1000, undefined, { signal })
   }
 }

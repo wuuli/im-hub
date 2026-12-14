@@ -72,7 +72,7 @@ export function createChecker({
   lark, source: suppliedSource, state, post, signal, log, since = null, pageLimit = 1,
   watchLogin = false, now = Date.now, pause = sleep, watchChats = [], topicLimit = DEFAULT_TOPIC_LIMIT,
   routes = post ? [{ name: 'default', post }] : [], batch = DEFAULT_BATCH, backgroundDelivery = false,
-  postTimeoutMs = DEFAULT_POST_TIMEOUT_MS, readHistory
+  postTimeoutMs = DEFAULT_POST_TIMEOUT_MS, readHistory, onMention
 }) {
   const enabled = routes.length > 0
   const orcaEnabled = routes.some(({ orca }) => orca)
@@ -81,7 +81,8 @@ export function createChecker({
   const matchNames = (event) => matchingRoutes(event).map(({ name }) => name)
   // Returns the messages this call queued for the first time.
   function admit(events, time, checkpoints = [], subscriptionCheckpoints = []) {
-    const { unmatched, admitted } = state.admit(events, time, checkpoints, matchNames, now(), subscriptionCheckpoints)
+    const { unmatched, admitted, mentions } = state.admit(events, time, checkpoints, matchNames, now(), subscriptionCheckpoints)
+    if (onMention) for (const event of mentions) onMention(event.chat_id, event.time)
     for (const { type, message_id } of unmatched) log(`${type} ${message_id} 没有匹配的路由。`)
     return admitted
   }
