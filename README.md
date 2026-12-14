@@ -194,7 +194,7 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
     "types": ["bot_mentioned", "bot_direct_message"],
     "orcaBot": "bot:example"
   }],
-  "batchQuietSeconds": 0
+  "conversationWindowSeconds": 8
 }
 ```
 
@@ -270,7 +270,8 @@ im-hub mark done --thread omt_xxx
 im-hub mark done --thread om_xxx --dry-run
 ```
 
-- 用 `IM_HUB_HOME` 选实例。命令读取该实例 `config.local.json` 里的 lark-bot 来源，用其中的 profile 以机器人身份读写表情，不读写状态库，后台任务运行时也能用。非 lark-bot 实例会拒绝执行。没有全局安装时，用 `node <实例目录>\node_modules\@wuuli\im-hub\cli.mjs mark …` 调用；入口会加载该实例当前启用的版本，所以实例要先更新到带 `mark` 的版本。
+- 用 `IM_HUB_HOME` 选实例。命令读取该实例 `config.local.json` 里的 lark-bot 来源，用其中的 profile 以机器人身份读写表情，后台任务运行时也能用。非 lark-bot 实例会拒绝执行。没有全局安装时，用 `node <实例目录>\node_modules\@wuuli\im-hub\cli.mjs mark …` 调用；入口会加载该实例当前启用的版本，所以实例要先更新到带 `mark` 的版本。
+- 开启会话合并后，`mark doing` 成功会在本地关联原投递。后续同会话的批次标为「追加更新」，引用最近一条仍在处理的消息编号和可用的 Orca 消息编号。`mark done` 逐条解除关联。自动加表情、预演和失败项都跳过。多路投递时按收件提示加 `--route <路由名>`，例如 `im-hub mark doing --message om_xxx --route bot-inbox`。省略时若有歧义，输出 `routeRequired`，可带路由重试。路由只区分本地进度，飞书表情由同一应用共用。
 - `doing`：在 `--message` 指定的消息上加处理中表情。本应用已经加过就不再加。
 - `done --message`：先加完成表情，再撤下本应用加的处理中表情。消息上没有处理中表情时也会加完成表情。
 - `done --thread`：传话题编号，或话题里任一条消息的编号。小桥读出整个话题，找出所有带本应用处理中表情的消息，逐条换成完成表情，例如同一件事在话题里被 @ 了两次，两条都会换。没有本应用处理中表情的消息不动。不在话题里的普通回复，只处理它本身和它回复的根消息。单个话题最多检查 500 条。
@@ -371,13 +372,18 @@ Mac 上的 bot 请把群或话题的链接或 ID、消息类型、到期时间�
 
 ## 连发合并
 
-消息先入库，再按路由、事件类型和会话分别等候投递。私聊用 `chat_id`，群聊用 `chat_id` 加 `thread_id` 或回复链的 `root_id`，普通群消息只用 `chat_id`。每批到达静默时限、最长等待时限或条数上限时开始投递。配置写在 `config.local.json`，重启后生效。
+消息先入库，再按收件路由和会话等候投递。私聊用 `chat_id`，群聊用 `chat_id` 加 `thread_id` 或回复链的 `root_id`，普通群消息只用 `chat_id`。开启会话窗口后，同话题的点名和跟帖可以一起送达。每批到达会话窗口、静默时限、最长等待时限或条数上限中的任意一项时开始投递。配置写在 `config.local.json`，重启后生效。
 
 | 配置 | 默认值 | 含义 |
 | --- | --- | --- |
+| `conversationWindowSeconds` | `lark-bot` 为 8，`lark-cli` 为 0 | 取 0 至 60 的整数。从首条入库起计时，点名和私聊从各自入库起最多等 2 秒。设为 0 恢复按事件类型分别合并。 |
 | `batchQuietSeconds` | 75 | 从同批最后一条入库起等候的秒数，允许 0。默认覆盖相邻的 60 秒查询轮次。 |
 | `batchMaxWaitSeconds` | 90 | 从同批第一条入库起等候的秒数，须至少等于静默秒数。两项时间配置上限均为 3600 秒。 |
 | `batchMaxMessages` | 10 | 常规批次的条数上限，可设 1 至 50。更大的积压分批发出。 |
+
+旧配置中 `batchQuietSeconds` 为 0 时到达即发。需要跨时刻攒批时，删去该项或将它调到会话窗口的秒数。以上时间只计算本地合并等待，后台约每秒检查一次，轮询、配额和投递耗时另计。卡片和文档评论各自分批。
+
+开启会话窗口时，群和话题更新也在 `messages` 中逐条保留类型、编号及可用链接。混合批有点名时优先按点名处理。机器人批次携带 `mark_route`，追加更新另有 `previous_delivery`，其中的旧编号只供关联。详见[会话更新设计](docs/design/conversation-updates.md)。
 
 群和话题更新，以及多条点名或私聊，都会带齐 `message_ids`、`count`、首尾消息发送时间 `first_time` 和 `last_time`，以及定位消息或会话的 `link`。多条点名或私聊另带 `messages`，每项保留单条事件的元数据。接收 `overflow` 的路由用旧提示词已支持的 `type: "overflow"` 投递这类合并，并提供原类型 `event_type`。只接收原类型的路由保留 `type` 和原来的顶层单条字段，使用新版提示词逐条读取 `message_ids`。常规单条点名或私聊仍使用原单条结构。
 

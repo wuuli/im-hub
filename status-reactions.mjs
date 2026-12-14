@@ -1,4 +1,5 @@
 import { isMessageId, isThreadId, LarkError } from './lark.mjs'
+import { isRouteName } from './routes.mjs'
 
 // Status reactions the receiving bot sets on the original Feishu messages: `doing` adds the bot's
 // in-progress reaction, `done` swaps it for the finished one. Only reactions this app added are touched.
@@ -18,8 +19,8 @@ const API_REASONS = {
 const BATCH_REASONS = { invalid: '消息编号无效', no_permission: '机器人对这条消息没有读取权限' }
 
 export const markUsage = `
-  node cli.mjs mark doing --message <消息编号>[,<消息编号>...] [--dry-run]
-  node cli.mjs mark done (--message <消息编号>[,<消息编号>...] | --thread <话题编号或其中任一消息编号>) [--dry-run]`
+  node cli.mjs mark doing --message <消息编号>[,<消息编号>...] [--route <路由名>] [--dry-run]
+  node cli.mjs mark done (--message <消息编号>[,<消息编号>...] | --thread <话题编号或其中任一消息编号>) [--route <路由名>] [--dry-run]`
 
 export function parseMarkArgs(args) {
   if (args[0] !== 'mark' || !MARK_ACTIONS.includes(args[1])) return
@@ -27,6 +28,7 @@ export function parseMarkArgs(args) {
   for (let i = 2; i < args.length; i += 1) {
     const flag = args[i]
     if (flag === '--dry-run' && !parsed.dryRun) parsed.dryRun = true
+    else if (flag === '--route' && !parsed.route && isRouteName(args[i + 1])) parsed.route = args[++i]
     else if (flag === '--message' && !parsed.messages && !parsed.thread && args[i + 1]) {
       const ids = args[++i].split(',').map((id) => id.trim())
       if (!ids.length || ids.length > MAX_MARK_MESSAGES || !ids.every(isMessageId)) return null
