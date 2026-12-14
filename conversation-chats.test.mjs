@@ -111,6 +111,7 @@ test('the conversation chat mapping survives a restart and only replaces the cha
 function fakeOrca({ chats = [] } = {}) {
   const open = new Map(chats.map((id) => [id, true]))
   const replies = new Map()
+  let requestShows = 0
   const sends = []
   let next = 100
   let failNext
@@ -126,6 +127,14 @@ function fakeOrca({ chats = [] } = {}) {
       assert.equal(value(args, 'bot'), botId)
       const rows = [...open].map(([id, isOpen]) => ({ id, closed: !isOpen }))
       return { stdout: JSON.stringify({ ok: true, result: { chats: rows.filter(({ closed }) => !closed) } }) }
+    }
+    // Read-only lookup of an earlier request, as `orchestration request-show` answers it.
+    if (args[1] === 'request-show') {
+      requestShows += 1
+      const id = value(args, 'request')
+      const stored = replies.has(id) && JSON.parse(replies.get(id)).result
+      const result = stored ? { requestId: id, state: 'completed', receipt: stored } : { requestId: id, state: 'absent' }
+      return { stdout: JSON.stringify({ ok: true, result }) }
     }
     assert.deepEqual(args.slice(0, 2), ['orchestration', 'send'])
     const send = { to: value(args, 'to'), chat: value(args, 'chat'), type: value(args, 'type'), from: value(args, 'from'),
@@ -147,7 +156,8 @@ function fakeOrca({ chats = [] } = {}) {
     if (failure === 'timeout') throw Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM', stdout: '' })
     return { stdout }
   }
-  return { invoke, sends, open, close: (id) => open.set(id, false), timeoutNext: () => { failNext = 'timeout' } }
+  return { invoke, sends, open, close: (id) => open.set(id, false), timeoutNext: () => { failNext = 'timeout' },
+    get requestShows() { return requestShows } }
 }
 
 function fakeFeishu() {
@@ -397,8 +407,9 @@ test('a restart during a new-chat send replays the stored request and keeps the 
   const restarted = run(signal, orca.invoke)
   time += 60_000
   await restarted.checker.verify(restarted.route)
-  assert.equal(orca.sends.length, 2)
-  assert.equal(orca.sends[1].requestId, orca.sends[0].requestId)
+  // Orca holds the reply to the stored request, so the check reads it instead of sending again.
+  assert.equal(orca.sends.length, 1)
+  assert.equal(orca.requestShows, 1)
   assert.equal(orca.open.size, 1)
   const chat = [...orca.open.keys()][0]
   assert.equal(state.orcaConversationChat('inbox', 'thread:omt_a'), chat)
@@ -406,8 +417,8 @@ test('a restart during a new-chat send replays the stored request and keeps the 
 
   pending = [event('om_a2', { root_id: 'om_a1' })]
   await restarted.checker.poll()
-  assert.equal(orca.sends.length, 3)
-  assert.equal(orca.sends[2].chat, chat)
+  assert.equal(orca.sends.length, 2)
+  assert.equal(orca.sends[1].chat, chat)
   assert.equal(state.counts('inbox').delivered, 2)
   assert.equal(state.orcaReceipt('inbox', 'om_a2').orcaSessionId, chat)
 })

@@ -286,7 +286,7 @@ test('a comment thread gets one Orca chat named after the document, outside Home
   // AbortSignal.timeout does not hold the event loop open by itself.
   const keepAlive = setInterval(() => {}, 1000)
   try {
-    assert.deepEqual(await slow.post({ type: 'bot_doc_comment' }, [event({ reply_id: 'r9' })]), { ok: false, reason: '飞书文档评论读取超时。' })
+    assert.deepEqual(await slow.post({ type: 'bot_doc_comment' }, [event({ reply_id: 'r9' })]), { ok: false, unsent: true, reason: '飞书文档评论读取超时。' })
   } finally { clearInterval(keepAlive) }
   assert.equal(orca.sends.length, 3)
 })

@@ -45,7 +45,8 @@ export function notificationEvent(message) {
 export function deliveryResult(result) {
   if (result.ok) return { ok: true, receipt: result.receipt ?? null }
   return { ok: false, retryable: Boolean(result.retry), ambiguous: Boolean(result.ambiguous || result.requestId),
-    reason: result.reason, retryDelay: result.retryDelay, ...(result.requestId && { request_id: result.requestId }) }
+    reason: result.reason, retryDelay: result.retryDelay, ...(result.requestId && { request_id: result.requestId }),
+    ...(result.unsent && !result.requestId && { unsent: true }) }
 }
 
 const compareTime = (left, right) => left.time.localeCompare(right.time)

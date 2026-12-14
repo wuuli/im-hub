@@ -17,6 +17,9 @@ const acceptedDeliveries = new Set(['admitted_queued', 'admitted_submitted'])
 const replayableErrors = new Set(['runtime_timeout', 'runtime_unavailable', 'operation_unknown'])
 const localJson = ['--environment', 'local', '--json']
 
+// Failed before anything reached Orca, so sending it later cannot deliver it twice.
+const unsent = (reason) => ({ ok: false, unsent: true, reason })
+
 function parseReply(raw) {
   try { return JSON.parse(raw) } catch { return null }
 }
@@ -186,23 +189,27 @@ function createConversationDelivery({ entry, target, readMessages, readComment, 
     return homes.length === 1 ? homes[0].id.toLowerCase() : undefined
   }
 
-  async function handoff({ chat, home, subject, text }, requestId) {
-    // The request ID is chosen here, so a lost reply can be replayed with it and never sends twice.
-    // Without --chat Orca lands the handoff in the bot's Home chat.
-    const args = ['orchestration', 'send', '--to', target.bot, ...(chat === HOME ? [] : ['--chat', chat]), '--type', 'handoff',
-      '--from', ORCA_SENDER, `--subject=${subject}`, `--body=${text}`, '--retry-request', requestId, ...localJson, '--full']
-    let stdout
-    try {
-      ({ stdout } = await invoke(entry, args, localOptions(signal, sendTimeout)))
-    } catch (error) {
-      signal.throwIfAborted()
-      const problem = parseReply(error.stdout)?.error ?? parseReply(error.stderr)?.error
-      if (error.killed || replayableErrors.has(problem?.code) || !problem) {
-        return { ok: false, requestId, reason: error.killed ? 'Orca 命令超时，投递结果需核实。' : 'Orca 回应中断，按原请求编号重放核实。' }
+  // `recorded` is the reply Orca already holds for this request, so the send is not repeated.
+  async function handoff({ chat, home, subject, text }, requestId, recorded) {
+    let reply = recorded
+    if (!reply) {
+      // The request ID is chosen here, so a lost reply can be replayed with it and never sends twice.
+      // Without --chat Orca lands the handoff in the bot's Home chat.
+      const args = ['orchestration', 'send', '--to', target.bot, ...(chat === HOME ? [] : ['--chat', chat]), '--type', 'handoff',
+        '--from', ORCA_SENDER, `--subject=${subject}`, `--body=${text}`, '--retry-request', requestId, ...localJson, '--full']
+      let stdout
+      try {
+        ({ stdout } = await invoke(entry, args, localOptions(signal, sendTimeout)))
+      } catch (error) {
+        signal.throwIfAborted()
+        const problem = parseReply(error.stdout)?.error ?? parseReply(error.stderr)?.error
+        if (error.killed || replayableErrors.has(problem?.code) || !problem) {
+          return { ok: false, requestId, reason: error.killed ? 'Orca 命令超时，投递结果需核实。' : 'Orca 回应中断，按原请求编号重放核实。' }
+        }
+        return { ok: false, refused: true, reason: 'Orca 未接受投递。' }
       }
-      return { ok: false, refused: true, reason: 'Orca 未接受投递。' }
+      reply = parseReply(stdout)
     }
-    const reply = parseReply(stdout)
     const expected = chat === 'new' ? undefined : chat === HOME ? home : chat
     const delivery = chat === HOME ? 'home_chat' : chat === target.inbox ? 'inbox_chat' : undefined
     const receipt = handedOff(reply, requestId, expected, delivery)
@@ -212,8 +219,25 @@ function createConversationDelivery({ entry, target, readMessages, readComment, 
     return { ok: false, requestId, reason: 'Orca 未返回可核实的回执，按原请求编号重放核实。' }
   }
 
-  async function settle(input, requestId, persist) {
-    let result = await handoff(input, requestId)
+  // Read-only: whether Orca recorded the original request, and its reply if it did. Nothing is sent.
+  async function recordedReply(requestId) {
+    let shown
+    try {
+      shown = await readOrca(entry, ['orchestration', 'request-show', '--request', requestId, ...localJson, '--full'],
+        localOptions(signal, sendTimeout), invoke)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!(error instanceof OrcaReadError)) throw error
+      return { failed: { ok: false, requestId, reason: `查询原请求失败（${error.message}），稍后再核实。` } }
+    }
+    if (shown?.state === 'pending') return { failed: { ok: false, requestId, reason: 'Orca 仍在处理原请求，稍后再核实。' } }
+    // Only a recorded message settles it; anything else replays the request, which Orca runs at most once.
+    const message = shown?.state === 'completed' && shown.receipt?.message
+    return message && typeof message === 'object' ? { reply: { ok: true, result: shown.receipt } } : {}
+  }
+
+  async function settle(input, requestId, persist, recorded) {
+    let result = await handoff(input, requestId, recorded)
     if (target.inbox) {
       if (!result.ok && result.refused && !result.landed && input.chat !== HOME) {
         // The inbox chat took no mail, whether Orca closed it or refused this send: Home takes it, never a new chat.
@@ -269,7 +293,7 @@ function createConversationDelivery({ entry, target, readMessages, readComment, 
       rows = await openRows()
     } catch {
       signal.throwIfAborted()
-      return { ok: false, reason: '无法查询目标 Orca 会话。' }
+      return unsent('无法查询目标 Orca 会话。')
     }
     const open = new Set(rows.map(({ id }) => id.toLowerCase()))
     const base = { mode: 'conversation', ...fields, text }
@@ -319,7 +343,7 @@ function createConversationDelivery({ entry, target, readMessages, readComment, 
         } catch (error) {
           signal.throwIfAborted()
           if (!readSignal.aborted && !(error instanceof LarkError)) throw error
-          return { ok: false, reason: '飞书原文读取失败。' }
+          return unsent('飞书原文读取失败。')
         }
         const firstMessage = messages.find(({ message_id }) => message_id === first.message_id)
         const label = direct ? undefined : topicLabel(await titleMessage(titleMessageId(first, chat), messages, readSignal))
@@ -329,7 +353,10 @@ function createConversationDelivery({ entry, target, readMessages, readComment, 
           ...(aliases.length && { replyKeys: aliases }) }, persist)
       })
     },
-    replay: (input, requestId) => exclusive(input.key, () => settle(input, requestId))
+    replay: (input, requestId) => exclusive(input.key, async () => {
+      const { failed, reply } = await recordedReply(requestId)
+      return failed ?? settle(input, requestId, undefined, reply)
+    })
   }
 }
 
@@ -344,7 +371,7 @@ async function readCommentDetails(readComment, events, signal, timeout) {
   } catch (error) {
     signal.throwIfAborted()
     if (!readSignal.aborted) throw error
-    return { ok: false, reason: '飞书文档评论读取超时。' }
+    return unsent('飞书文档评论读取超时。')
   }
 }
 
@@ -387,9 +414,9 @@ export function createOrcaDelivery({ entry, target, readMessages, readComment, s
         sessionId = await resolveSession(entry, target, localOptions(signal, timeout), invoke)
       } catch {
         signal.throwIfAborted()
-        return { ok: false, reason: '无法查询目标 Orca 会话。' }
+        return unsent('无法查询目标 Orca 会话。')
       }
-      if (!sessionId) return { ok: false, reason: '未找到目标 Orca 会话。' }
+      if (!sessionId) return unsent('未找到目标 Orca 会话。')
       let text
       if (payload.type === 'delivery_test') text = `${source}\n\n${testLabel}。`
       else if (payload.type === 'login_expired') text = `${source}\n\n飞书用户登录自 ${payload.time} 起失效，请检查原有用户授权。`
@@ -404,7 +431,7 @@ export function createOrcaDelivery({ entry, target, readMessages, readComment, s
         } catch (error) {
           signal.throwIfAborted()
           if (!readSignal.aborted && !(error instanceof LarkError)) throw error
-          return { ok: false, reason: '飞书原文读取失败。' }
+          return unsent('飞书原文读取失败。')
         }
       }
       const input = { sessionId, text }

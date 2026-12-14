@@ -176,6 +176,9 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 - 普通群里没有根消息的点名，之后对它的回复（包括话题回复）进同一个 chat，除非这条回复链已经有自己的 chat。
 - 会话与 chat 的对应关系存在实例数据目录的状态库里，重启后沿用。chat 被 Orca 关闭后，下一条消息新开 chat，正文注明接续之前的会话并附话题链接，再更新对应关系。
 - 每次发送前生成 request ID 并写入状态库。回应中断或进程重启后，小桥按同一 request ID 重放核实，不会重复新开 chat。
+- 重放核实先用只读的 `orca orchestration request-show --request <ID>` 查询原请求。Orca 已记下消息时，直接按记录判定，不再发送。Orca 没有这条请求的记录时，才用 `--retry-request` 按同一 ID 重放，Orca 对同一 ID 最多执行一次。查询超时，或 Orca 仍在处理原请求时，稍后再核实。
+- 在发给 Orca 之前就失败的批次，例如读取飞书原文超时，或查询会话列表失败，此时还没有 request ID，小桥稍后会重新投递。
+- 核实和重新投递都在失败 1 分钟后进行。之后依次间隔 2、4、8、16 分钟，最多 5 次。仍不成功的批次留给人工，用 `reconcile` 登记结果。
 - 群名和群类型以机器人身份读取。读取失败时标题写「飞书群聊」，带话题编号的消息按话题区分。
 - `test-delivery` 和登录失效提醒仍发往 Home。
 
@@ -186,6 +189,7 @@ New-Item -ItemType Directory -Path $env:IM_HUB_HOME -Force | Out-Null
 - 每批消息用 `orca orchestration send --chat <UUID> --type handoff` 投递。标题、正文和末尾的不用回复说明与按会话分 chat 相同：群消息为「群名 · 话题标题或 MR 号」，私聊为「私聊 · 对方姓名」，文档评论为「文档标题 · 文档评论」。群里点名、话题跟帖（`bot_topic_reply`）、私聊和文档评论（`bot_doc_comment`）都按此投递。
 - 投递前读取 bot 的会话列表。这个 chat 已关闭时，直接不带 `--chat` 投到 Home。Orca 拒收时，换一个新的 request ID 改投 Home。两种情况都不新开 chat，并在日志里记一行。
 - 回应中断或进程重启时，按原 request ID 重放核实，不改投 Home，避免同一批消息投递两次。
+- 这个 chat 正在带 Run 时，Orca 把邮件放进该 Run 的信箱，回执写的是 `run:<Run 编号>`。只要它与回执里的 `run_id` 一致，就按投到这个 chat 计。
 - 这个 chat 已关闭时，`doctor` 的 Orca bot 路由检查会报错并注明投递将改投 Home。
 - `test-delivery` 和登录失效提醒仍发往 Home。
 
