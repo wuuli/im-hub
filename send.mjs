@@ -23,9 +23,10 @@ function validateText(text, mentions, maxChars) {
   const normalized = text.normalize('NFKC').replace(/\p{Cf}/gu, '')
   if (!text.isWellFormed() || [...text].length > maxChars || (!normalized.trim() && !mentions.length) ||
       /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(text) ||
-      /@|<\s*\/?\s*at\b|&lt;\s*at\b/iu.test(normalized)) {
-    throw new InputError('正文为空、过长或含提及标记，请只用 --mention-bot 指定机器人。')
+      /@\s*(?:所有人|全体成员|all\b|everyone\b)|<\s*\/?\s*at\b|&lt;\s*at\b/iu.test(normalized)) {
+    throw new InputError('正文为空、过长或含全员提及或原始提及标记。')
   }
+  return normalized.includes('@')
 }
 
 async function identify(orca, signal) {
@@ -37,17 +38,43 @@ async function identify(orca, signal) {
   }
 }
 
-function authorization(policy, caller, chat, action, mentions) {
+function authorization(policy, caller, target, args, text) {
   if (!isAutomationId(caller?.id) || policy.trigger !== 'bots') return
   const rules = policy.bots.filter(({ bot }) => {
     const selector = bot.slice(4)
     return isAutomationId(selector) ? selector === caller.id : selector === caller.name
   })
   if (!rules.length) return
-  const allowed = rules.some(({ chats, actions }) => chats.includes(chat) && actions.includes(action) &&
-    (!mentions.length || actions.includes('mention-bot')))
+  const scoped = rules.filter(({ chats }) => chats.includes(target.chatId))
+  const action = args.parentId ? 'reply' : 'send'
+  const allowed = scoped.some(({ actions }) => actions.includes(action) &&
+    (!args.mentions.length || actions.includes('mention-bot')))
   if (!allowed) throw new InputError('发送白名单未授权该群或动作。')
-  return Math.min(...rules.map(({ perHour }) => perHour))
+  if (scoped.some(({ threadReplyOnly }) => threadReplyOnly) && !(args.parentId && args.inThread && target.threadId)) {
+    throw new InputError('白名单只允许在已有话题内回复。')
+  }
+  const required = new Set(scoped.map(({ onlyMentionBot }) => onlyMentionBot).filter(Boolean))
+  if (required.size && (required.size !== 1 || text !== '' || args.mentions.length !== 1 || args.users.length)) {
+    throw new InputError('白名单只允许单独提及一个指定机器人。')
+  }
+  return { perHour: Math.min(...rules.map(({ perHour }) => perHour)), onlyMentionBot: [...required][0] }
+}
+
+function resolveMembers(members, selectors, label) {
+  const seen = new Set()
+  return selectors.map((selector) => {
+    const matches = members.filter(({ id, name }) => isOpenId(selector) ? id === selector : name === selector)
+    if (matches.length !== 1 || !isOpenId(matches[0].id) || seen.has(matches[0].id)) {
+      throw new InputError(`请指定群内唯一且未重复的${label}。`)
+    }
+    seen.add(matches[0].id)
+    return matches[0]
+  })
+}
+
+async function resolveUsers(lark, chatId, selectors) {
+  if (!selectors.length) return []
+  return resolveMembers(await lark.chatUsers(chatId), selectors, '成员')
 }
 
 async function resolveBots(lark, state, identity, chatId, selectors, now, refresh = false) {
@@ -58,15 +85,7 @@ async function resolveBots(lark, state, identity, chatId, selectors, now, refres
     cache = { at: now, members: await lark.chatBots(chatId) }
     state.set(cacheKey, cache)
   }
-  const seen = new Set()
-  return selectors.map((selector) => {
-    const matches = cache.members.filter(({ id, name }) => isOpenId(selector) ? id === selector : name === selector)
-    if (matches.length !== 1 || !isOpenId(matches[0].id) || seen.has(matches[0].id)) {
-      throw new InputError('请指定群内唯一且未重复的机器人。')
-    }
-    seen.add(matches[0].id)
-    return matches[0]
-  })
+  return resolveMembers(cache.members, selectors, '机器人')
 }
 
 async function destination(lark, parentId, chatId) {
@@ -94,7 +113,7 @@ async function verifyIdentity(state, lark, row) {
 function summary(row) {
   const { send_id, status, transport, chat_id, parent_id, message_id, reason, recall_status, copy_status } = row
   return { send_id, status, transport, chat_id, parent_id, message_id, reason, recall_status, copy_status,
-    ...(status === 'pending_confirm' && { preview: { text: row.text, bots: row.bots, in_thread: row.in_thread } }) }
+    ...(status === 'pending_confirm' && { preview: { text: row.text, bots: row.bots, users: row.users, in_thread: row.in_thread } }) }
 }
 
 function existing(row, fingerprint) {
@@ -114,7 +133,8 @@ async function preview(row, lark, recall) {
       lines.push(`父消息摘要 ${excerpt}`)
     }
   }
-  for (const bot of row.bots) lines.push(`@ ${bot.name}（${bot.id}）`)
+  for (const user of row.users) lines.push(`@ 真人 ${user.name}（${user.id}）`)
+  for (const bot of row.bots) lines.push(`@ 机器人 ${bot.name}（${bot.id}）`)
   lines.push('', '正文', row.text ?? '（已到期）')
   return lines.join('\r\n')
 }
@@ -153,11 +173,13 @@ function checkedResult(result) {
 }
 
 async function checkPending(row, state, lark, identity, policy, now) {
-  validateText(row.text, row.bots, policy.limits.maxChars)
+  validateText(row.text, [...row.bots, ...row.users], policy.limits.maxChars)
   const target = await destination(lark, row.parent_id, row.chat_id)
   const bots = await resolveBots(lark, state, identity, target.chatId, row.bots.map(({ id }) => id), now(), true)
-  if (target.chatId !== row.chat_id || target.threadId !== row.thread_id || JSON.stringify(bots) !== JSON.stringify(row.bots)) {
-    throw new InputError('去向或机器人资料已变化，请重新提交。')
+  const users = await resolveUsers(lark, target.chatId, row.users.map(({ id }) => id))
+  if (target.chatId !== row.chat_id || target.threadId !== row.thread_id || JSON.stringify(bots) !== JSON.stringify(row.bots) ||
+      JSON.stringify(users) !== JSON.stringify(row.users)) {
+    throw new InputError('去向或被提及对象已变化，请重新提交。')
   }
 }
 
@@ -227,19 +249,27 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
     }
 
     const text = args.stdin ? await readSendText(input, policy.limits.maxChars) : args.text
-    validateText(text, args.mentions, policy.limits.maxChars)
+    const containsAt = validateText(text, [...args.mentions, ...args.users], policy.limits.maxChars)
     const caller = await identify(orcaClient(config, signal), signal)
     const actor = caller?.id ?? localActor()
-    const fingerprint = hash(JSON.stringify([actor, args.parentId, args.chatId, args.inThread, args.mentions, text]))
+    const fields = [actor, args.parentId, args.chatId, args.inThread, args.mentions, text]
+    if (args.users.length) fields.push(args.users)
+    const fingerprint = hash(JSON.stringify(fields))
     const previous = store.find(args.key)
     if (previous) return existing(previous, fingerprint)
     const identity = await verifyIdentity(state, lark)
     const target = await destination(lark, args.parentId, args.chatId)
-    const botLimit = authorization(policy, caller, target.chatId, args.parentId ? 'reply' : 'send', args.mentions)
+    const rule = authorization(policy, caller, target, args, text)
+    // Human mentions, including ambiguous plain-text @ markers, always need a desktop confirmation.
+    const botLimit = args.users.length || containsAt ? undefined : rule?.perHour
     if (botLimit && !copyRoute(config)) throw new InputError('请配置本人接收发送抄送的 send.notifyRoute。')
-    const bots = await resolveBots(lark, state, identity, target.chatId, args.mentions, now())
+    const bots = await resolveBots(lark, state, identity, target.chatId, args.mentions, now(), Boolean(rule?.onlyMentionBot))
+    if (rule?.onlyMentionBot && bots[0]?.id !== rule.onlyMentionBot) {
+      throw new InputError('白名单只允许提及指定机器人。')
+    }
+    const users = await resolveUsers(lark, target.chatId, args.users)
     const client = botLimit && await prepare({ owner_id: identity.ownerId, app_id: identity.appId })
-    const { row, claimed } = store.create({ ...args, ...identity, ...target, actor, fingerprint, bots, text,
+    const { row, claimed } = store.create({ ...args, ...identity, ...target, actor, fingerprint, bots, users, text,
       trigger: botLimit ? 'bots' : 'owner', textHash: hash(text) }, now(), policy.limits, botLimit)
     if (!claimed) return existing(row, fingerprint)
     return await deliver(store, claimed, client, now, copy, config, signal)

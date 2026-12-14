@@ -257,6 +257,27 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
     ])
   }
 
+  async function chatMembers(chatId, type) {
+    if (bot || !isChatId(chatId)) throw new LarkError('需要用户身份和有效群编号。', 'invalid')
+    const bucket = type === 'bot' ? 'bots' : 'users'
+    const reply = await command(`chat.${bucket}`, [
+      'im', '+chat-members-list', '--as', 'user', '--chat-id', chatId, '--member-types', type,
+      '--member-id-type', 'open_id', '--page-all', '--jq',
+      `{ok, identity, data: (.data | {${bucket}, truncations, has_more, page_token})}`
+    ])
+    const { [bucket]: members, truncations, has_more: more, page_token: next } = reply.data ?? {}
+    if (reply.ok !== true || reply.identity !== 'user' || !Array.isArray(members) || more || next ||
+        (truncations != null && (!Array.isArray(truncations) || truncations.length))) {
+      throw new LarkError('无法取得完整的群成员名单。', 'invalid')
+    }
+    return members.map(({ member_id: id, name }) => {
+      if (!isOpenId(id) || typeof name !== 'string' || !name.trim() || /[\p{Cc}\p{Cf}]/u.test(name)) {
+        throw new LarkError('群成员资料不完整。', 'invalid')
+      }
+      return { id, name }
+    })
+  }
+
   return {
     // A raw read-only API call under this identity, for readers kept in their own modules.
     async query(operation, method, path, { params = {}, data, jq }, requestSignal = signal) {
@@ -448,25 +469,8 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       })
       return readItems(reply).find(({ message_id }) => message_id === messageId)
     },
-    async chatBots(chatId) {
-      if (bot || !isChatId(chatId)) throw new LarkError('需要用户身份和有效群编号。', 'invalid')
-      const reply = await command('chat.bots', [
-        'im', '+chat-members-list', '--as', 'user', '--chat-id', chatId, '--member-types', 'bot',
-        '--member-id-type', 'open_id', '--page-all', '--jq',
-        '{ok, identity, data: (.data | {bots, truncations, has_more, page_token})}'
-      ])
-      const { bots, truncations, has_more: more, page_token: next } = reply.data ?? {}
-      if (reply.ok !== true || reply.identity !== 'user' || !Array.isArray(bots) || more || next ||
-          (truncations != null && (!Array.isArray(truncations) || truncations.length))) {
-        throw new LarkError('无法取得完整的群机器人名单。', 'invalid')
-      }
-      return bots.map(({ member_id: id, name }) => {
-        if (!isOpenId(id) || typeof name !== 'string' || !name.trim() || /[\p{Cc}\p{Cf}]/u.test(name)) {
-          throw new LarkError('群机器人资料不完整。', 'invalid')
-        }
-        return { id, name }
-      })
-    },
+    chatBots: (chatId) => chatMembers(chatId, 'bot'),
+    chatUsers: (chatId) => chatMembers(chatId, 'user'),
     async findChats(query) {
       let reply
       try {

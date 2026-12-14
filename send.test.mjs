@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { configure, InputError } from './config.mjs'
 import { createLark } from './lark.mjs'
@@ -43,7 +44,8 @@ function fixture(t, trigger = 'bots') {
     messageMetadata: async (id) => ({ message_id: id, chat_id: 'oc_first', thread_id: `omt_${id.slice(3)}` }),
     readDeliveryMessages: async ([id]) => [{ message_id: id, content: 'parent preview' }],
     checkChat: async () => {},
-    chatBots: async () => [{ id: 'ou_helper', name: 'helper' }]
+    chatBots: async () => [{ id: 'ou_helper', name: 'helper' }],
+    chatUsers: async () => [{ id: 'ou_member', name: 'member' }]
   }
   const client = {
     async send(row) {
@@ -139,15 +141,69 @@ test('each bot needs one matching group and action rule, unknown callers go to o
   assert.throws(() => configure({ send: { bots: [{ bot: 'bot:alpha', chats: [], actions: ['send'] }] } }), InputError)
 })
 
-test('reject raw mention markup, people, duplicates and ambiguous bot names before transport', async (t) => {
+test('reject mass mentions, raw markup, people in bot selectors and ambiguous bot names', async (t) => {
   const f = fixture(t)
-  for (const text of ['@所有人', '@someone', '<at user_id="person">', '＠all', '<\u200bat>']) {
+  for (const text of ['@所有人', '@everyone', '<at user_id="person">', '＠all', '<\u200bat>']) {
     await assert.rejects(f.run([...reply('bad'), '--text', text]), InputError)
   }
   f.lark.chatBots = async () => [{ id: 'ou_one', name: 'helper' }, { id: 'ou_two', name: 'helper' }]
   await assert.rejects(f.run(reply('ambiguous')), /唯一/)
   await assert.rejects(f.run(['send', '--reply-to', 'om_first', '--mention-bot', 'ou_human', '--request-key', 'human']), /唯一/)
   assert.equal(f.sent.length, 0)
+})
+
+test('a restricted bot can only mention the configured member once inside an existing thread', async (t) => {
+  const f = fixture(t)
+  f.config.send.bots[0].threadReplyOnly = true
+  f.config.send.bots[0].onlyMentionBot = 'ou_helper'
+  f.config.send.bots.push({ bot: `bot:${alpha.id}`, chats: ['oc_first'], actions: ['send', 'reply', 'mention-bot'] })
+  f.save()
+  f.lark.chatBots = async () => [{ id: 'ou_helper', name: 'helper' }, { id: 'ou_other', name: 'other' }]
+  assert.equal((await f.run(reply('allowed'))).status, 'sent')
+  f.advance(5000)
+  await assert.rejects(f.run(reply('outside').filter((flag) => flag !== '--in-thread')), /已有话题/)
+  await assert.rejects(f.run([...reply('extra'), '--text', 'extra']), /一个指定机器人/)
+  await assert.rejects(f.run([...reply('many'), '--mention-bot', 'other']), /一个指定机器人/)
+  await assert.rejects(f.run([...reply('mixed'), '--mention-user', 'ou_member']), /一个指定机器人/)
+  await assert.rejects(f.run(reply('other').map((arg) => arg === 'helper' ? 'other' : arg)), /指定机器人/)
+  await assert.rejects(f.run(['send', '--chat', 'oc_first', '--mention-bot', 'helper', '--request-key', 'new']), /已有话题/)
+  await assert.rejects(f.run(['send', '--reply-to', 'om_first', '--in-thread', '--text', 'alone', '--request-key', 'empty']), /指定机器人/)
+  f.lark.messageMetadata = async (id) => ({ message_id: id, chat_id: 'oc_first' })
+  await assert.rejects(f.run(reply('missing')), /已有话题/)
+  assert.equal(f.sent.length, 1)
+  f.config.send.bots[0].onlyMentionBot = 'helper'
+  assert.throws(() => configure(f.config), InputError)
+})
+
+test('allowlisted callers still need separate owner approval for each person mention, including mixed MCP requests', async (t) => {
+  const f = fixture(t)
+  const first = await f.run(['send', '--reply-to', 'om_first', '--mention-user', 'ou_member', '--request-key', 'human'])
+  const mixed = await callTool('send', { reply_to: 'om_second', mention_user: ['ou_member'],
+    mention_bot: ['helper'], request_key: 'mixed' }, f.options)
+  const second = JSON.parse(mixed.content[0].text)
+  assert.equal(first.status, 'pending_confirm')
+  assert.equal(second.status, 'pending_confirm')
+  assert.equal((await f.run([...reply('plain'), '--text', '@member'])).status, 'pending_confirm')
+  assert.equal(f.sent.length, 0)
+  await f.run(['send', 'confirm', first.send_id])
+  assert.equal(f.sent.length, 1)
+  assert.equal(f.sent[0].trigger, 'owner')
+  assert.deepEqual(f.sent[0].users, [{ id: 'ou_member', name: 'member' }])
+  assert.match(f.prompts[0], /真人.*ou_member/)
+  assert.equal((await f.run(['sends', 'show', second.send_id])).status, 'pending_confirm')
+  f.lark.chatUsers = async () => []
+  await assert.rejects(f.run(['send', 'confirm', second.send_id]), /成员/)
+  assert.equal(f.sent.length, 1)
+})
+
+test('audit rows created before user mentions keep their request keys and an empty member list', async (t) => {
+  const f = fixture(t)
+  const first = await f.run(reply('legacy'))
+  const db = new DatabaseSync(join(f.root, '.bridge', 'state.sqlite'))
+  try { db.exec('ALTER TABLE sends DROP COLUMN users') } finally { db.close() }
+  assert.deepEqual(await f.run(reply('legacy')), first)
+  assert.deepEqual((await f.run(['sends', 'show', first.send_id])).users, [])
+  assert.equal(f.sent.length, 1)
 })
 
 test('atomic claim persists before transport and a timeout cannot be retried', async (t) => {

@@ -5,7 +5,7 @@ import { isChatId, isMessageId } from './lark.mjs'
 import { isAutomationId } from './routes.mjs'
 
 export const sendUsage = `
-  node cli.mjs send (--reply-to 父消息编号 [--in-thread] | --chat 群编号) [--mention-bot 机器人名称或编号]...
+  node cli.mjs send (--reply-to 父消息编号 [--in-thread] | --chat 群编号) [--mention-bot 机器人名称或编号]... [--mention-user 成员编号]...
     [--text 正文 | --text-file -] [--transport web] --request-key 唯一键
   node cli.mjs send confirm <发送编号> | send recall <发送编号>
   node cli.mjs sends [--limit 条数] | sends show <发送编号>`
@@ -25,6 +25,7 @@ export function parseSendArgs(argv) {
   }
   const flags = new Map()
   const mentions = []
+  const users = []
   for (let i = 1; i < argv.length; i++) {
     const flag = argv[i]
     if (flags.has(flag)) invalid()
@@ -34,9 +35,10 @@ export function parseSendArgs(argv) {
     }
     const value = argv[++i]
     if (typeof value !== 'string' || !value || value.startsWith('--')) invalid()
-    if (flag === '--mention-bot') {
-      if (mentions.length >= 20 || value.length > 128 || !value.trim() || /[\p{Cc}\p{Cf}]/u.test(value)) invalid()
-      mentions.push(value)
+    if (flag === '--mention-bot' || flag === '--mention-user') {
+      if (mentions.length + users.length >= 20 || value.length > 128 || !value.trim() || /[\p{Cc}\p{Cf}]/u.test(value)) invalid()
+      if (flag === '--mention-user') users.push(value)
+      else mentions.push(value)
     } else if (['--reply-to', '--chat', '--request-key', '--text', '--text-file', '--transport'].includes(flag)) {
       flags.set(flag, value)
     } else invalid()
@@ -49,8 +51,8 @@ export function parseSendArgs(argv) {
   if ((parentId ? !isMessageId(parentId) || chatId : !isChatId(chatId) || inThread) ||
       !key || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(key) || (flags.get('--transport') ?? 'web') !== 'web' ||
       (stdin && (flags.get('--text-file') !== '-' || flags.has('--text'))) ||
-      (!stdin && !flags.has('--text') && !mentions.length)) invalid()
-  return { command, parentId, chatId, key, inThread, mentions, stdin, text: flags.get('--text') ?? '' }
+      (!stdin && !flags.has('--text') && !mentions.length && !users.length)) invalid()
+  return { command, parentId, chatId, key, inThread, mentions, users, stdin, text: flags.get('--text') ?? '' }
 }
 
 export async function readSendText(input, maxChars) {
@@ -90,7 +92,7 @@ const dialog = `
   $cancel.Text = '取消'
   $cancel.DialogResult = 'Cancel'
   $ok = New-Object Windows.Forms.Button
-  $ok.Text = if ($body.Text.StartsWith('撤回')) { '撤回' } else { '发送' }
+  $ok.Text = if ($body.Text.StartsWith('撤回')) { '撤回' } elseif ($body.Text.StartsWith('恢复')) { '恢复' } else { '发送' }
   $ok.DialogResult = 'OK'
   $panel.Controls.AddRange(@($cancel, $ok))
   $form.Controls.AddRange(@($body, $panel))
