@@ -86,13 +86,14 @@ export function createGateway({ schema, credentials, guard, signal, fetcher = fe
     }
   }
 
-  async function call(operation, input, cid = randomUUID()) {
+  async function call(operation, input, cid = randomUUID(), onDispatch) {
     if (!Object.hasOwn(requests, operation) || (writes.includes(operation) && !writable)) throw new WebError('forbidden')
     const { id, request, response } = schema.commands[operation]
     const payload = codec.encode(request, input)
     const body = codec.encode(packet, { cmd: id, payloadType: 1, payload, cid })
     if (writes.includes(operation)) guard.check()
     else guard.read()
+    onDispatch?.()
     const bytes = await exchange(id, body)
     guard.check()
     try {
@@ -106,5 +107,5 @@ export function createGateway({ schema, credentials, guard, signal, fetcher = fe
       throw new WebError('decode')
     }
   }
-  return { call, codec }
+  return { call, codec, schema }
 }
