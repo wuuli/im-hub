@@ -85,7 +85,7 @@ test('mark arguments accept doing and done on messages and done on a thread', ()
   for (const args of [['mark', 'doing'], ['mark', 'doing', '--thread', 'omt_a'], ['mark', 'done', '--message', 'oc_a'],
     ['mark', 'done', '--message', 'om_a', '--thread', 'omt_a'], ['mark', 'done', '--thread', 'oc_a'],
     ['mark', 'done', '--message', tooMany], ['mark', 'done', '--message', 'om_a', '--dry-run', '--dry-run'],
-    ['mark', 'done', '--message', 'om_a', '--route', 'x'], ['mark', 'undo', '--message', 'om_a']]) {
+    ['mark', 'done', '--message', 'om_a', '--route', 'X'], ['mark', 'undo', '--message', 'om_a']]) {
     assert.equal(parseMarkArgs(args) ?? null, null, args.join(' '))
     assert.throws(() => readArgs(args), InputError, args.join(' '))
   }

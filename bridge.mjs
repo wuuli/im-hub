@@ -1,4 +1,5 @@
 import { hubMessage, deliveryResult, notificationEvent, updatePayload } from './message.mjs'
+import { pendingBatches } from './conversation-updates.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { DEFAULT_BATCH, DEFAULT_POST_TIMEOUT_MS } from './config.mjs'
 import { createLarkSource, isMessageId, LarkError, SEARCH_TYPES } from './sources/lark-cli/index.mjs'
@@ -23,27 +24,6 @@ const ORCA_MAX_CHECKS = 5
 export { toEvent } from './sources/lark-cli/events.mjs'
 export const isoTime = (time) => new Date(time).toISOString()
 
-function pendingBatches(rows, { quietMs, maxWaitMs, maxMessages }, account) {
-  const groups = new Map()
-  for (const row of rows) {
-    const message = hubMessage(row.event, account)
-    const { kind, conversation, source } = message
-    const update = kind === 'watched' || kind === 'thread_update'
-    const key = JSON.stringify([source, kind, conversation.parent, conversation.id, message.card?.card_message_id])
-    if (!groups.has(key)) groups.set(key, { key, rows: [], update })
-    groups.get(key).rows.push({ ...row, message })
-  }
-  for (const group of groups.values()) {
-    const { rows } = group
-    group.deferred = rows.some(({ deferred }) => deferred)
-    const first = rows[0].queuedAt
-    group.dueAt = rows.length >= maxMessages || group.deferred || first === null ? 0 :
-      Math.min(first + maxWaitMs, rows.at(-1).queuedAt + quietMs)
-  }
-  return [...groups.values()].sort((left, right) => left.dueAt - right.dueAt ||
-    Number(left.update) - Number(right.update))
-}
-
 // Callback values belong to the local Orca delivery, including when a webhook retries.
 function publicEvent(event) {
   if (event.type !== 'bot_card_action') return event
@@ -52,16 +32,16 @@ function publicEvent(event) {
   return metadata
 }
 
-function notificationPayload(events, overflow) {
+function notificationPayload(events, overflow, primary) {
   if (events.length === 1 && !overflow) return events[0]
   const ordered = [...events].sort((left, right) => left.time.localeCompare(right.time))
-  const first = ordered[0]
+  const first = primary ?? ordered[0]
   return {
     ...first,
     ...(overflow && { type: 'overflow', event_type: first.type }),
     count: ordered.length, messages: ordered,
     message_ids: ordered.map(({ message_id }) => message_id),
-    first_time: first.time, last_time: ordered.at(-1).time,
+    first_time: ordered[0].time, last_time: ordered.at(-1).time,
     link: ordered.findLast(({ message_link }) => message_link)?.message_link
   }
 }
@@ -162,13 +142,23 @@ export function createChecker({
           if (deferred) log(`路由 ${name} 已达小时限额，新暂缓 ${deferred} 条。`)
           break
         }
-        const { key, rows, update, deferred, dueAt } = group
+        const { key, rows, update, deferred, dueAt, conversationKey } = group
         if (dueAt > now()) break
         const quotaBatch = !update && canAggregate && (remaining === 1 || deferred)
         const size = quotaBatch && !route.orca ? MAX_BATCH : limits.maxMessages
         const events = rows.slice(0, size).map(({ message }) => message)
         const wire = events.map((message) => publicEvent(notificationEvent(message)))
-        const payload = update ? updatePayload(wire) : notificationPayload(wire, quotaBatch || (canAggregate && events.length > 1))
+        const overflow = quotaBatch || (canAggregate && events.length > 1)
+        const primary = conversationKey ? wire.find(({ type }) => type === 'mentioned' || type === 'bot_mentioned') : undefined
+        const payload = update ? updatePayload(wire) : notificationPayload(wire, overflow, primary)
+        if (conversationKey) {
+          if (update) payload.messages = wire.toSorted((left, right) => left.time.localeCompare(right.time))
+          if (wire[0].type.startsWith('bot_')) {
+            payload.mark_route = name
+            const previous = state.previousDelivery(name, conversationKey, verificationTarget(route))
+            if (previous) payload.previous_delivery = previous
+          }
+        }
         const limit = !update && canAggregate && !quotaBatch ? HOUR_LIMIT - 1 : HOUR_LIMIT
         active.set(key, tryDelivery(route, events, payload, quotaBatch, limit, update, deadline)
           .then((delivered) => { if (!delivered) failures += 1 }, (error) => { rejected ??= error })
