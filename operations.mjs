@@ -16,6 +16,7 @@ import { describeSubscription, resolveSubscription } from './subscription-cli.mj
 import { createSubscriptionOrca, subscriptionProblem } from './subscription-orca.mjs'
 import { openState } from './state.mjs'
 import { acknowledgeUpdate } from './updates.mjs'
+import { markStatus } from './status-reactions.mjs'
 
 const isoTime = (time) => new Date(time).toISOString()
 const receiptText = ({ requestId, messageId }) =>
@@ -242,6 +243,13 @@ export async function executeOperation(args, { root, signal, print = console.log
       state.close()
     }
     return
+  }
+  if (command === 'mark') {
+    if (!config.botSource) throw new InputError('mark 需要 lark-bot 来源：表情以该实例的机器人身份添加和撤下。')
+    const { doingReaction: doing, doneReaction: done } = config.botSource
+    const result = await markStatus({ lark: larkClient(config, signal), ...args, doing, done, signal })
+    print(JSON.stringify(result, null, 2))
+    return result.ok ? 0 : 1
   }
   if (command === 'status') {
     const state = openState(stateDirectory)
