@@ -306,6 +306,13 @@ export function openState(directory, writable = false, acquireLock = writable) {
         set('botBackfill', { profile, start, end, status: 'pending' })
       })
     },
+    update(key, change) {
+      return transaction(db, () => {
+        const next = change(get(key))
+        set(key, next)
+        return next
+      })
+    },
     botDirectChats() {
       return db.prepare(`SELECT DISTINCT json_extract(payload, '$.chat_id') AS chat
         FROM messages WHERE json_extract(payload, '$.type') = 'bot_direct_message'`).all().map(({ chat }) => chat)
@@ -349,6 +356,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
       return transaction(db, () => {
         const unmatched = []
         const admitted = []
+        const mentions = []
         const at = queuedAt ?? Date.now()
         const active = subscriptions.list(at)
         for (const input of events) {
@@ -358,6 +366,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
           const subscription = matchingSubscription(event, active)
           if (!subscription && subscriptionOnly) continue
           if (!see.run(message.source, message.id).changes) continue
+          if (event.type === 'mentioned') mentions.push(event)
           if (subscription) {
             const type = subscription.kind === 'thread' && event.type === 'chat_update' ? 'thread_update' : event.type
             subscriptions.enqueue(subscription.bot_id, {
@@ -374,7 +383,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
         if (time !== undefined) set('cursor', time)
         for (const [key, value] of checkpoints) set(key, value)
         if (subscriptionCheckpoints.length) subscriptions.advance(subscriptionCheckpoints)
-        return { unmatched, admitted }
+        return { unmatched, admitted, mentions }
       })
     },
     settleInterrupted() {

@@ -33,7 +33,7 @@ function updateCookies(cookies, headers) {
   }
 }
 
-export async function responseText(response, limit = 1_048_576) {
+export async function responseBytes(response, limit = 1_048_576) {
   if (!response.body) throw new WebError('protocol')
   const chunks = []
   let size = 0
@@ -42,7 +42,7 @@ export async function responseText(response, limit = 1_048_576) {
     if (size > limit) throw new WebError('protocol')
     chunks.push(chunk)
   }
-  return Buffer.concat(chunks).toString('utf8')
+  return Buffer.concat(chunks)
 }
 
 function parseResponse(text) {
@@ -80,7 +80,7 @@ export function createAccountClient({ signal, fetcher = fetch, now = Date.now, p
         await response.body?.cancel().catch(() => {})
         return
       }
-      const text = await responseText(response, format === 'html' ? 4_194_304 : 1_048_576)
+      const text = (await responseBytes(response, format === 'html' ? 4_194_304 : 1_048_576)).toString('utf8')
       return { headers: response.headers, data: format === 'html' ? text : parseResponse(text) }
     } catch (error) {
       if (error instanceof WebError) throw error

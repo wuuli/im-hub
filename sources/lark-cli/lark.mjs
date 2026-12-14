@@ -490,6 +490,15 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       })
       return readItems(reply).find(({ message_id }) => message_id === messageId)
     },
+    async latestMetadata(chatId) {
+      if (!isChatId(chatId)) throw new LarkError('飞书群聊编号无效。', 'invalid')
+      const reply = await api('message.latest', 'GET', MESSAGES_PATH, {
+        params: { container_id_type: 'chat', container_id: chatId, page_size: '1',
+          sort_type: 'ByCreateTimeDesc', only_thread_root_messages: 'false' },
+        jq: LIST_FIELDS
+      })
+      return readItems(reply, identity)[0]
+    },
     chatBots: (chatId) => chatMembers(chatId, 'bot'),
     chatUsers: (chatId) => chatMembers(chatId, 'user'),
     async findChats(query) {
