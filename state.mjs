@@ -89,6 +89,9 @@ function prepareSchema(db) {
       ${subscriptionSchema}
       ${sendSchema}
     `)
+    if (!db.prepare('PRAGMA table_info(sends)').all().some(({ name }) => name === 'users')) {
+      db.exec("ALTER TABLE sends ADD COLUMN users TEXT NOT NULL DEFAULT '[]'")
+    }
     if (!db.prepare('PRAGMA table_info(verification_batches)').all().some(({ name }) => name === 'review_until_ms')) {
       db.exec(`ALTER TABLE verification_batches ADD COLUMN review_until_ms INTEGER;
         UPDATE verification_batches SET review_until_ms = next_check_ms + ${HOUR_MS} WHERE status='failed' AND resent=1;`)

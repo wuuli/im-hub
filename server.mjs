@@ -33,6 +33,7 @@ const sendTool = {
       request_key: { ...string, maxLength: 128 }, reply_to: string, chat: string,
       in_thread: { type: 'boolean' }, text: { ...string, maxLength: 4000 },
       mention_bot: { type: 'array', minItems: 1, maxItems: 20, items: string },
+      mention_user: { type: 'array', minItems: 1, maxItems: 20, items: string, description: '提及真人需要本人逐条确认。' },
       transport: { ...string, enum: ['web'] }
     }
   }
@@ -72,6 +73,7 @@ export function toolArgs(name, args, enabled = tools) {
     }
     if (args.in_thread) argv.push('--in-thread')
     for (const bot of args.mention_bot ?? []) argv.push('--mention-bot', bot)
+    for (const user of args.mention_user ?? []) argv.push('--mention-user', user)
   }
   if (args.target !== undefined) argv.push(String(args.target))
   if (args.ids) argv.push(...args.ids)
