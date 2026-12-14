@@ -89,7 +89,7 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
 
   add('config', 'config.local.json', Boolean(configPresent && config), !config ? '请修正本地 JSON 配置。' :
     !configPresent ? '复制自动化卡片地址后运行 set-webhook --from-clipboard 创建。' : '配置存在且可读。')
-  if (config) checks.push(...await checkChannels(config.plugins, { signal, platform, now }))
+  if (config) checks.push(...await checkChannels(config.plugins, { root, signal, platform, now }))
   if (config && !config.botSource) {
     const { enabled, trigger, bots, notifyRoute } = config.send
     const ready = sendingEnabled(config)

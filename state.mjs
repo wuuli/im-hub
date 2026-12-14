@@ -170,6 +170,10 @@ export function lockConfiguration(directory) {
   return lockDatabase(directory, 'config.sqlite', '配置正在更新，请稍后重试。', 5000)
 }
 
+export function lockWebAccount(directory) {
+  return lockDatabase(directory, 'web-account.sqlite', '网页账号正在更新，请稍后重试。')
+}
+
 export function openState(directory, writable = false, acquireLock = writable) {
   const path = join(directory, 'state.sqlite')
   if (!writable && !existsSync(path)) return null

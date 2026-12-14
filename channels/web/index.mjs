@@ -1,11 +1,137 @@
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+import { channelStore } from '../../channels.mjs'
+import { InputError } from '../../config.mjs'
+import { confirmOwner } from '../../send-cli.mjs'
+import { lockWebAccount, openState } from '../../state.mjs'
+import { createAccountClient, WebError } from './auth.mjs'
+import { credentialStore } from './secrets.mjs'
+
+export { credentialStore }
 export const apiVersion = 1
 
-export function doctor({ platform }) {
-  const ok = platform === 'win32'
-  return [{ id: 'web_platform', item: '网页通道平台', ok, severity: 'warning',
-    next: ok ? 'Windows 可用。' : '网页通道需要 Windows。' }]
+const messages = {
+  auth: '网页登录失效或未完成，请检查后重新扫码。',
+  network: '网页服务暂时不可用，请检查网络。',
+  protocol: '网页登录响应无法识别。',
+  identity: '网页账号发生变化，通道已熔断。请核实账号。',
+  rate: '网页服务触发限速，通道已熔断。',
+  breaker: '网页通道已熔断，请本人核查后执行 im-hub web reset。',
+  expired: '登录二维码已过期。',
+  cancelled: '已取消登录。',
+  storage: '请检查当前 Windows 用户和 DPAPI 凭据存储。',
+  terminal: '请将终端调整到至少 66 列、35 行。'
 }
 
-export function start({ options, notify }) {
-  if (options.receive) return notify('channel_degraded', 'unsupported')
+const identityHash = (userId) => createHash('sha256').update(userId).digest('hex')
+
+export function accountAccess(store, options) {
+  const { now = Date.now } = options
+  function check() {
+    if (store.get('breaker')) throw new WebError('breaker')
+  }
+  function trip(reason) {
+    if (!store.get('breaker')) store.set('breaker', { reason, at: now() })
+  }
+  function verifyUser(id) {
+    const prior = store.get('identity')
+    if (prior && prior !== identityHash(id)) {
+      trip('identity')
+      throw new WebError('identity')
+    }
+  }
+  const client = createAccountClient({ ...options, check, trip, verifyUser })
+  return { client, check, trip }
+}
+
+export async function manageAccount(action, options) {
+  const { root, signal, platform = process.platform, interactive = process.stdin.isTTY && process.stdout.isTTY,
+    secrets = credentialStore(root), confirm = confirmOwner } = options
+  if (platform !== 'win32' || !interactive) throw new InputError('请本人在 Windows 交互终端管理网页账号。')
+  const directory = join(root, '.bridge')
+  const lock = lockWebAccount(directory)
+  let state
+  try {
+    state = openState(directory, true, false)
+    const store = channelStore(state, 'web', 'account')
+    if (action === 'logout') {
+      secrets.remove()
+      store.set('generation', null)
+      return '本地凭据已删除。请在飞书设备管理中移除这台网页设备。'
+    }
+    if (action === 'reset') {
+      if (!store.get('breaker')) return '网页通道当前未熔断。'
+      if (!await confirm('恢复网页通道流量。请先核查账号、设备和熔断原因。')) return '已取消恢复。'
+      signal.throwIfAborted()
+      store.set('breaker', null)
+      return '网页通道熔断已解除。'
+    }
+    if (action !== 'login') throw new WebError('protocol')
+    const { client, check } = accountAccess(store, options)
+    const credentials = await client.signIn()
+    signal.throwIfAborted()
+    check()
+    secrets.write(credentials)
+    store.set('identity', identityHash(credentials.userId))
+    store.set('generation', credentials.savedAt)
+    return '已登录。'
+  } catch (error) {
+    const reason = error instanceof WebError ? error.kind : error?.message === 'terminal' ? 'terminal' : 'storage'
+    throw new InputError(messages[reason] ?? messages.protocol)
+  } finally {
+    try { state?.close() } finally { lock.close() }
+  }
+}
+
+export async function doctor(options) {
+  const { root, platform, now = Date.now, secrets = credentialStore(root) } = options
+  const supported = platform === 'win32'
+  const checks = [{ id: 'web_platform', item: '网页通道平台', ok: supported, severity: 'warning',
+    next: supported ? 'Windows 可用。' : '网页通道需要 Windows。' }]
+  if (!supported) return checks
+  let credentials
+  try {
+    credentials = secrets.read()
+    const age = credentials && Math.max(0, Math.floor((now() - credentials.savedAt) / 86_400_000))
+    checks.push({ id: 'web_credentials', item: '网页凭据', ok: Boolean(credentials),
+      next: credentials ? `当前用户 DPAPI 可读取，已保存 ${age} 天。` : '请本人执行 im-hub web login。' })
+  } catch {
+    checks.push({ id: 'web_credentials', item: '网页凭据', ok: false, next: messages.storage })
+  }
+  const directory = join(root, '.bridge')
+  const state = openState(directory)
+  try {
+    const metadata = {
+      get: (key) => state && channelStore(state, 'web', 'account').get(key),
+      set(key, value) {
+        const writable = openState(directory, true, false)
+        try { channelStore(writable, 'web', 'account').set(key, value) } finally { writable.close() }
+      }
+    }
+    const access = accountAccess(metadata, options)
+    access.check()
+    if (!credentials) return checks
+    await access.client.ticket(credentials)
+    checks.push({ id: 'web_session', item: '网页登录', ok: true, next: '登录探测通过。' })
+  } catch (error) {
+    checks.push({ id: 'web_session', item: '网页登录', ok: false, next: messages[error.kind] ?? messages.protocol })
+  } finally { state?.close() }
+  return checks
+}
+
+export async function start({ options, notify, signal, secrets, kv, platform = process.platform, fetcher }) {
+  if (!options.receive) return
+  if (platform !== 'win32') return notify('channel_degraded', 'unsupported')
+  const store = kv('account')
+  const { client, check } = accountAccess(store, { signal, fetcher })
+  try {
+    check()
+    const credentials = secrets.read()
+    if (!credentials) return notify('channel_login_expired', 'auth')
+    await client.ticket(credentials)
+  } catch (error) {
+    const reason = store.get('breaker')?.reason ?? error.kind
+    return notify(reason === 'auth' ? 'channel_login_expired' : 'channel_degraded', reason)
+  }
+  return notify('channel_degraded', 'unsupported')
 }

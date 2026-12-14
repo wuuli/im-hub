@@ -37,13 +37,15 @@ export async function checkChannels(plugins, context, registry) {
   return checks
 }
 
-export async function runChannel({ name, plugin, options }, { signal, state, lark, secrets, hint, notify, log }) {
+export function channelStore(state, name, namespace) {
+  const keyFor = (key) => `plugin:${name}:${JSON.stringify([namespace, key])}`
+  return { get: (key) => state.get(keyFor(key)), set: (key, value) => state.set(keyFor(key), value) }
+}
+
+export async function runChannel({ name, plugin, options }, { root, signal, state, lark, secrets, hint, notify, log }) {
   const safeReason = (reason) => reasons.has(reason) ? reason : 'protocol'
   const report = (reason) => log(`${name} 通道异常（${safeReason(reason)}）。`)
-  const kv = (namespace) => {
-    const keyFor = (key) => `plugin:${name}:${JSON.stringify([namespace, key])}`
-    return { get: (key) => state.get(keyFor(key)), set: (key, value) => state.set(keyFor(key), value) }
-  }
+  const kv = (namespace) => channelStore(state, name, namespace)
   async function notice(type, reason) {
     if (signal.aborted || !CHANNEL_EVENTS.includes(type)) return
     try {
@@ -55,7 +57,7 @@ export async function runChannel({ name, plugin, options }, { signal, state, lar
   try {
     const { chatInfo, messageMetadata, list, messageTopic } = lark
     await plugin.start({ options, signal, kv, lark: { chatInfo, messageMetadata, list, messageTopic },
-      secrets, hint, notify: notice, log: report })
+      secrets: secrets ?? plugin.credentialStore?.(root), hint, notify: notice, log: report })
   } catch {
     if (signal.aborted) return
     report('protocol')

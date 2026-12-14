@@ -22,6 +22,15 @@
 | `reconcile` | `reconcile <完整消息编号> --route <路由> --verified <证据>` 或 `--closed <原因>` | 逐条登记已核实送达或人工结案 |
 | `send` | `send --reply-to <父消息> --in-thread --mention-bot <机器人> --request-key <唯一键>` | 仅在网页发送及 `bots` 档位开启时提供，自动识别当前 Orca bot |
 
+### 网页账号（Windows）
+
+网页插件默认关闭。使用 `lark-cli` 用户来源时，在 `config.local.json` 的 `plugins` 数组中将 `web` 的 `enabled` 设为 `true` 即可管理账号。`options.receive`、`options.send` 和顶层 `send.enabled` 分别控制收发。当前阶段已接入登录探测，长连接和网页传输在后续版本接入。
+
+1. 本人在至少 66 列、35 行的 Windows 交互终端执行 `im-hub web login`。用飞书扫描终端二维码，在手机上核对并确认，二维码最多显示 180 秒。
+2. `im-hub doctor` 显示当前用户是否能解密凭据以及保存天数。插件启用、存在凭据且通道可用时，它会向飞书请求一张临时票据验证登录。凭据由 Windows 当前用户范围的 DPAPI 保护，密文保存在数据目录的 `web/session.dpapi`。
+3. 登录被拒、票据失效、触发限速或网页账号变化会触发熔断。本人核实原因后，在交互终端执行 `im-hub web reset` 并确认桌面提示。登录已失效时再执行 `im-hub web login`。
+4. `im-hub web logout` 删除本地密文。请在飞书的设备管理中移除这台网页设备。退出后仍保留本实例的账号校验哈希和熔断状态。
+
 ### 网页发送闸门与审计
 
 本阶段提供发送闸门和本地审计。实际发送、撤回等待网页传输接入。默认配置关闭发送。用户来源需要同时开启 `plugins` 中 `web` 的 `enabled`、`options.send` 和顶层 `send.enabled`。`send.trigger` 默认是 `owner`，每条请求先返回 `pending_confirm`，本人在 30 分钟内运行 `im-hub send confirm <发送编号>`，在 Windows 桌面对话框核对去向、父消息摘要、机器人和正文。撤回使用 `im-hub send recall <发送编号>` 并另行确认。

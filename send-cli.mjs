@@ -90,7 +90,7 @@ const dialog = `
   $cancel.Text = '取消'
   $cancel.DialogResult = 'Cancel'
   $ok = New-Object Windows.Forms.Button
-  $ok.Text = if ($body.Text.StartsWith('撤回')) { '撤回' } else { '发送' }
+  $ok.Text = if ($body.Text.StartsWith('撤回')) { '撤回' } elseif ($body.Text.StartsWith('恢复')) { '恢复' } else { '发送' }
   $ok.DialogResult = 'OK'
   $panel.Controls.AddRange(@($cancel, $ok))
   $form.Controls.AddRange(@($body, $panel))
