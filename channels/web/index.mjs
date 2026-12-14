@@ -6,6 +6,9 @@ import { confirmOwner } from '../../send-cli.mjs'
 import { lockWebAccount, openState } from '../../state.mjs'
 import { createAccountClient, WebError } from './auth.mjs'
 import { credentialStore } from './secrets.mjs'
+import { readSchema } from './schema.mjs'
+import { createGateway, trafficGuard } from './gateway.mjs'
+import { listen } from './connection.mjs'
 
 export { credentialStore }
 export const apiVersion = 1
@@ -63,6 +66,7 @@ export async function manageAccount(action, options) {
       if (!store.get('breaker')) return '网页通道当前未熔断。'
       if (!await confirm('恢复网页通道流量。请先核查账号、设备和熔断原因。')) return '已取消恢复。'
       signal.throwIfAborted()
+      for (const key of ['decode', 'reconnect', 'rejected']) store.set(key, null)
       store.set('breaker', null)
       return '网页通道熔断已解除。'
     }
@@ -89,6 +93,13 @@ export async function doctor(options) {
   const checks = [{ id: 'web_platform', item: '网页通道平台', ok: supported, severity: 'warning',
     next: supported ? 'Windows 可用。' : '网页通道需要 Windows。' }]
   if (!supported) return checks
+  if (options.options?.receive || options.options?.send) {
+    const schema = readSchema()
+    const age = schema && now() - Date.parse(schema.date)
+    checks.push({ id: 'web_schema', item: '网页协议快照', severity: 'warning',
+      ok: Boolean(schema && age >= 0 && age <= 60 * 86_400_000),
+      next: schema ? `快照日期 ${schema.date}。` : '协议表缺失或不兼容，请核对安装包。' })
+  }
   let credentials
   try {
     credentials = secrets.read()
@@ -119,19 +130,42 @@ export async function doctor(options) {
   return checks
 }
 
-export async function start({ options, notify, signal, secrets, kv, platform = process.platform, fetcher }) {
+export async function start(context) {
+  const { options, notify, signal, secrets, kv, platform = process.platform, fetcher, now = Date.now } = context
   if (!options.receive) return
   if (platform !== 'win32') return notify('channel_degraded', 'unsupported')
   const store = kv('account')
-  const { client, check } = accountAccess(store, { signal, fetcher })
+  const controller = new AbortController()
+  const scoped = AbortSignal.any([signal, controller.signal])
+  const { client, check } = accountAccess(store, { signal: scoped, fetcher, now })
+  const status = (value) => store.set('connection', { status: value, at: now() })
+  let watch
   try {
     check()
     const credentials = secrets.read()
     if (!credentials) return notify('channel_login_expired', 'auth')
-    await client.ticket(credentials)
+    const schema = context.schema ?? readSchema()
+    if (!schema) return notify('channel_degraded', 'protocol')
+    const guard = trafficGuard(store, credentials, scoped, now)
+    const gateway = createGateway({ schema, credentials, guard, signal: scoped, fetcher })
+    watch = setInterval(() => {
+      try { guard.check() } catch { controller.abort() }
+    }, 1000)
+    const onMessages = async (messages) => {
+      guard.check()
+      store.set('lastPush', now())
+      await context.onMessages?.(messages)
+    }
+    await listen({ schema, credentials, guard, gateway, signal: scoped, now, account: client, status, onMessages,
+      openSocket: context.openSocket })
+    if (controller.signal.aborted) check()
   } catch (error) {
+    if (signal.aborted) return
     const reason = store.get('breaker')?.reason ?? error.kind
     return notify(reason === 'auth' ? 'channel_login_expired' : 'channel_degraded', reason)
+  } finally {
+    clearInterval(watch)
+    controller.abort()
+    status('disconnected')
   }
-  return notify('channel_degraded', 'unsupported')
 }

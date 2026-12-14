@@ -292,6 +292,13 @@ export function openState(directory, writable = false, acquireLock = writable) {
     },
     get,
     set,
+    update(key, change) {
+      return transaction(db, () => {
+        const next = change(get(key))
+        set(key, next)
+        return next
+      })
+    },
     botDirectChats() {
       return db.prepare(`SELECT DISTINCT json_extract(payload, '$.chat_id') AS chat
         FROM messages WHERE json_extract(payload, '$.type') = 'bot_direct_message'`).all().map(({ chat }) => chat)
