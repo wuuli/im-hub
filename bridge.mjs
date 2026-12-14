@@ -15,6 +15,9 @@ const MAX_BATCH = 50
 const MAX_SOURCE_REQUESTS = 20
 const DELIVERY_WINDOW_MS = 60_000
 const CONCURRENT_CONVERSATIONS = 3
+// An Orca batch is checked again, or resent when nothing reached Orca, 1 minute after it failed and then
+// after another 2, 4, 8 and 16 minutes; after the fifth try it is left for review.
+const ORCA_MAX_CHECKS = 5
 
 
 export { toEvent } from './sources/lark-cli/events.mjs'
@@ -113,8 +116,9 @@ export function createChecker({
       }
       reason = result.reason
       if (orca) {
-        state.failVerification(name, events[0], Boolean(result.request_id), now() + VERIFY_DELAY_MS, result)
-        log(`路由 ${name} 投递未获 Accepted 回执（${reason}），共 ${events.length} 条。`)
+        // A request ID is checked again under that ID; a batch that never reached Orca is sent again later.
+        state.failVerification(name, events[0], Boolean(result.request_id || result.unsent), now() + VERIFY_DELAY_MS, result)
+        log(`路由 ${name} 投递未获 Accepted 回执（${reason}），共 ${events.length} 条${result.unsent ? '，稍后重新投递' : ''}。`)
         return false
       }
       ambiguous = result.ambiguous === true
@@ -234,11 +238,24 @@ export function createChecker({
     if (replayOrca || route.waker?.id === 'orca-send') {
       const due = state.dueBatches(name, verificationTarget(route), now())
       for (const batch of due.slice(0, CONCURRENT_CONVERSATIONS)) {
-        if (!batch.orcaRequestId || !batch.orcaInput || !state.beginReplay(now(), name, batch, HOUR_LIMIT)) continue
-        const result = route.waker ? await route.waker.verify(batch, batch.from) : await replayOrca(batch.orcaInput, batch.orcaRequestId)
-        if (result.ok) state.deliver(name, now(), batch.events, source.deliveryCheckpoints, result.receipt)
-        else state.failVerification(name, batch.events[0], false, now(), result)
-        log(`路由 ${name} 重放核实${result.ok ? '已获 Accepted 回执' : '未获 Accepted 回执'}，共 ${batch.events.length} 条。`)
+        const { orcaUnsent: resend, orcaChecks: checks } = batch
+        if (!resend && (!batch.orcaRequestId || !batch.orcaInput)) continue
+        if (!state.beginOrcaCheck(now(), name, batch, HOUR_LIMIT, ORCA_MAX_CHECKS)) continue
+        // Nothing of an unsent batch reached Orca, so it is sent afresh; any other batch is only checked under its request ID.
+        const result = resend ? await postRoute(route, batch.payload, batch.events) :
+          route.waker ? await route.waker.verify(batch, batch.from) : await replayOrca(batch.orcaInput, batch.orcaRequestId)
+        const action = resend ? '重新投递' : '重放核实'
+        if (result.ok) {
+          state.deliver(name, now(), batch.events, source.deliveryCheckpoints, result.receipt)
+          log(`路由 ${name} ${action}已获 Accepted 回执，共 ${batch.events.length} 条。`)
+          continue
+        }
+        // A timeout or a request Orca still holds is checked again later, with a growing delay and a bounded count.
+        const again = Boolean(result.ambiguous || result.request_id || result.unsent) && checks + 1 < ORCA_MAX_CHECKS
+        const delay = VERIFY_DELAY_MS * 2 ** (checks + 1)
+        state.failVerification(name, batch.events[0], again, now() + (again ? delay : 0), result)
+        log(`路由 ${name} ${action}未获 Accepted 回执（${result.reason ?? '原因不明'}），共 ${batch.events.length} 条，` +
+          `${again ? `${delay / 60_000} 分钟后再试（第 ${checks + 1}/${ORCA_MAX_CHECKS} 次）` : '留待人工核实'}。`)
       }
       return
     }

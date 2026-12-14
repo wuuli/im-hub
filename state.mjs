@@ -95,6 +95,10 @@ function prepareSchema(db) {
     for (const column of ['orca_message_id', 'orca_request_id', 'orca_input', 'orca_receipt']) {
       if (!verificationColumns.includes(column)) db.exec(`ALTER TABLE verification_batches ADD COLUMN ${column} TEXT`)
     }
+    // How many times an Orca batch was checked again or, when nothing reached Orca, sent again.
+    if (!verificationColumns.includes('orca_checks')) {
+      db.exec('ALTER TABLE verification_batches ADD COLUMN orca_checks INTEGER NOT NULL DEFAULT 0')
+    }
     if (columns.length && !legacy && !columns.includes('queued_at_ms')) {
       db.exec('ALTER TABLE messages ADD COLUMN queued_at_ms INTEGER;')
     }
@@ -232,6 +236,8 @@ export function openState(directory, writable = false, acquireLock = writable) {
       id: row.id, automationId: row.automation_id, payload: parseStateJson(row.payload),
       from: row.coverage_from_ms, nextCheck: row.next_check_ms, status: row.status, resent: Boolean(row.resent),
       ...(row.orca_request_id && { orcaRequestId: row.orca_request_id, orcaInput: parseStateJson(row.orca_input) }),
+      // Neither a request ID nor a prepared send was stored, so nothing of this batch reached Orca.
+      orcaUnsent: !row.orca_request_id && row.orca_input == null, orcaChecks: row.orca_checks ?? 0,
       events: db.prepare('SELECT message_id, payload FROM messages WHERE verification_id = ? ORDER BY rowid').all(row.id)
         .map(({ message_id, payload }) => ({ ...parseStateJson(payload), message_id }))
     }
@@ -347,9 +353,11 @@ export function openState(directory, writable = false, acquireLock = writable) {
       return db.prepare("UPDATE messages SET status = 'unconfirmed' WHERE status = 'processing'").run().changes
     },
     settleInterruptedOrca() {
+      // A batch with a request ID is checked again under that ID, and one with nothing stored never reached Orca.
+      // Only a prepared send without a request ID, or a request without its input, cannot be checked or resent safely.
       db.prepare(`UPDATE verification_batches SET status='failed', orca_input=NULL
         WHERE status='pending' AND automation_id GLOB 'orca:*'
-        AND (orca_request_id IS NULL OR resent=1)
+        AND ((orca_request_id IS NULL AND orca_input IS NOT NULL) OR (orca_request_id IS NOT NULL AND orca_input IS NULL))
         AND EXISTS (SELECT 1 FROM messages WHERE verification_id=verification_batches.id AND status='unconfirmed')`).run()
     },
     counts(route = 'default') {
@@ -493,6 +501,20 @@ export function openState(directory, writable = false, acquireLock = writable) {
           UPDATE verification_batches SET status = 'pending', resent = 1, coverage_from_ms = ?, next_check_ms = ?
           WHERE id = ? AND route = ? AND status = ? AND resent = 0
         `).run(now, now + VERIFY_DELAY_MS, batch.id, route, batch.status)
+        if (!result.changes) return false
+        db.prepare("UPDATE messages SET status = 'processing' WHERE verification_id = ?").run(batch.id)
+        db.prepare('INSERT INTO attempts (route, at_ms) VALUES (?, ?)').run(route, now)
+        return true
+      })
+    },
+    // Unlike beginReplay, an Orca batch can be checked again up to `maxChecks` times: a check never sends twice.
+    beginOrcaCheck(now, route, batch, limit, maxChecks) {
+      return transaction(db, () => {
+        if (countAttempts.get(route, now - HOUR_MS).count >= limit) return false
+        const result = db.prepare(`
+          UPDATE verification_batches SET resent = 1, orca_checks = orca_checks + 1, coverage_from_ms = ?, next_check_ms = ?
+          WHERE id = ? AND route = ? AND status = 'pending' AND orca_checks = ? AND orca_checks < ?
+        `).run(now, now + VERIFY_DELAY_MS, batch.id, route, batch.orcaChecks, maxChecks)
         if (!result.changes) return false
         db.prepare("UPDATE messages SET status = 'processing' WHERE verification_id = ?").run(batch.id)
         db.prepare('INSERT INTO attempts (route, at_ms) VALUES (?, ?)').run(route, now)
