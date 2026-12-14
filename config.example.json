@@ -1,6 +1,9 @@
 {
   "webhookUrl": "",
   "routes": [],
+  "plugins": [
+    { "name": "web", "enabled": false, "options": { "receive": false, "send": false } }
+  ],
   "watchChats": [],
   "intervalSeconds": 60,
   "postTimeoutSeconds": 20,

@@ -21,7 +21,7 @@
     "im-hub-daemon": "daemon.mjs"
   },
   "files": [
-    "*.mjs", "!*.test.mjs", "config.example.json", "sources/", "wakers/", "prompts/", "scripts/", "AGENTS.md"
+    "*.mjs", "!*.test.mjs", "config.example.json", "channels/", "sources/", "wakers/", "prompts/", "scripts/", "AGENTS.md"
   ],
   "engines": {
     "node": ">=22.13.0 <23"

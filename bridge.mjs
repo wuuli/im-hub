@@ -4,7 +4,7 @@ import { DEFAULT_BATCH, DEFAULT_POST_TIMEOUT_MS } from './config.mjs'
 import { createLarkSource, isMessageId, LarkError, SEARCH_TYPES } from './sources/lark-cli/index.mjs'
 import { deliveryEvidence } from './orca-history.mjs'
 import { ORCA_BATCH_LIMIT } from './orca-delivery.mjs'
-import { matchesRoute } from './routes.mjs'
+import { channelNoticeId, matchesRoute } from './routes.mjs'
 import { StateError, VERIFY_DELAY_MS } from './state.mjs'
 import { DEFAULT_TOPIC_LIMIT } from './watch.mjs'
 
@@ -310,23 +310,32 @@ export function createChecker({
       log('飞书用户登录失效，暂停搜索，每 10 分钟复查。')
     }
     const payload = { type: 'login_expired', time: loginExpiry.time }
+    await deliverNotice(payload, `login_expired:${loginExpiry.time}`, loginExpiry, isNew)
+    return { complete: false, failures: 0, loginExpired: true }
+  }
+
+  function notify({ type, channel, reason }) {
+    const payload = { type, channel, reason, time: isoTime(now()) }
+    return deliverNotice(payload, channelNoticeId(payload))
+  }
+
+  async function deliverNotice(payload, id, expiry = {}, isNew = true) {
     const targets = matchingRoutes(payload)
-    if (enabled && isNew && !targets.length) log('login_expired 没有匹配的路由。')
-    const id = `login_expired:${loginExpiry.time}`
+    if (enabled && isNew && !targets.length) log(`${payload.type} 没有匹配的路由。`)
     await deliverToRoutes(targets, async (route) => {
       const { name, orca } = route
       const target = verificationTarget(route)
       signal.throwIfAborted()
-      if (!state.beginLoginExpiryNotice(now(), HOUR_LIMIT, name, loginExpiry, id, payload, target)) return 0
+      if (!state.beginNotice(now(), HOUR_LIMIT, name, expiry, id, payload, target)) return 0
       const event = { message_id: id }
       const result = await postRoute(route, payload, [event])
       if (result.ok) state.deliver(name, now(), [event], undefined, result.receipt)
-      else if (target) state.failVerification(name, event, orca ? Boolean(result.request_id) : result.ambiguous === true,
+      else if (target) state.failVerification(name, event, orca ? Boolean(result.request_id || result.unsent) : result.ambiguous === true,
         now() + VERIFY_DELAY_MS, orca ? result : undefined)
-      log(`路由 ${name} 登录失效提醒${result.ok ? '已送达' : '未获成功响应'}。`)
+      const label = payload.type === 'login_expired' ? '登录失效' : '网页通道'
+      log(`路由 ${name} ${label}提醒${result.ok ? '已送达' : '未获成功响应'}。`)
       return 0
     })
-    return { complete: false, failures: 0, loginExpired: true }
   }
 
   function recoverLogin() {
@@ -410,7 +419,7 @@ export function createChecker({
   }
 
   // Bot sources own no resources to close; the daemon still closes every checker before it reloads.
-  return { start, poll, flush, nextDeliveryAt, verify, replayHeld, close: () => source.close?.(),
+  return { start, poll, notify, flush, nextDeliveryAt, verify, replayHeld, close: () => source.close?.(),
     listen: source.listen && (() => source.listen(admit)) }
 }
 

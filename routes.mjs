@@ -1,6 +1,8 @@
 import { isChatId, SEARCH_TYPES } from './lark.mjs'
 
-export const USER_EVENT_TYPES = [...SEARCH_TYPES, 'overflow', 'chat_update', 'thread_update', 'login_expired']
+export const CHANNEL_EVENTS = ['channel_degraded', 'channel_login_expired']
+export const USER_EVENT_TYPES = [...SEARCH_TYPES, 'overflow', 'chat_update', 'thread_update', 'login_expired', ...CHANNEL_EVENTS]
+export const channelNoticeId = ({ type, channel, time }) => `${type}-${channel}-${Date.parse(time)}`
 export const BOT_EVENT_TYPES = ['bot_mentioned', 'bot_direct_message', 'bot_topic_reply',
   'bot_doc_comment', 'overflow']
 export const EVENT_TYPES = [...new Set([...USER_EVENT_TYPES, ...BOT_EVENT_TYPES])]

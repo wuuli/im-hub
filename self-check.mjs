@@ -9,6 +9,7 @@ import { validateRoutes } from './operations.mjs'
 import { serve, tools } from './server.mjs'
 import { operationNames, readArgs } from './runtime.mjs'
 import './bridge.mjs'
+import { loadChannels } from './channels.mjs'
 
 try {
   if (!supportedNode(process.version) || !Object.values(manifest.bin).every((file) => existsSync(join(packageRoot, file))) ||
@@ -16,7 +17,10 @@ try {
     throw new Error()
   }
   const root = dataRoot()
-  validateRoutes(configure(readLocalConfig(root) ?? {}).routes)
+  const config = configure(readLocalConfig(root) ?? {})
+  validateRoutes(config.routes)
+  const { checks } = await loadChannels(config.plugins)
+  if (checks.some(({ ok }) => !ok)) throw new Error()
   const state = openState(join(root, '.bridge'))
   try {
     state?.get('cursor')

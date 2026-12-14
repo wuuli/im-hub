@@ -567,7 +567,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
           .run(orcaResult.request_id ?? orcaResult.requestId ?? null, Number(ambiguous), id)
       })
     },
-    beginLoginExpiryNotice(now, limit, route, expiry, id, payload, automationId) {
+    beginNotice(now, limit, route, expiry, id, payload, automationId) {
       return transaction(db, () => {
         if ((route === 'default' && expiry.attempted) || countAttempts.get(route, now - HOUR_MS).count >= limit) return false
         const result = db.prepare(`

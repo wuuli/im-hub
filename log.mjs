@@ -27,6 +27,8 @@ export function appendUnexpectedError(path, error, webhookUrls, consecutive) {
       .replace(/\b[a-z][a-z0-9+.-]*(?::(?:\\?\/){2}|%3a%2f%2f)[^\s"'<>]+/gi, redacted)
       .replace(/(?:\/|%2f)hooks(?:\/|%2f)wh_[\w-]+(?:\/|%2f)[\w-]+/gi, redacted)
       .replace(/\bBearer\s+[\w.~+\/=-]+/gi, `Bearer ${redacted}`)
+      .replace(/\b(?:set-)?cookie[s]?["']?\s*[:=][^\r\n]*/gi, redacted)
+      .replace(/\b(?:session(?:_?id)?|ticket|access_key|passport_web_did|swp_csrf_token|appKey|x-flow-key)["']?\s*[:=]\s*["']?[^\s"',;}\]]+/gi, redacted)
       .replace(/(\b[\w-]*token["']?\s*[:=]\s*["']?)[^\s"',;}\]]+/gi, `$1${redacted}`)
     for (const secret of secrets) text = text.replaceAll(secret, redacted)
     return text

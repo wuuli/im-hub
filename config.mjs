@@ -33,6 +33,19 @@ function readConfigFile(path, label, optional = false) {
   return config
 }
 
+function configurePlugins(plugins = []) {
+  if (!Array.isArray(plugins) || plugins.length > 1) throw new InputError('plugins 仅支持一个内置 web 插件。')
+  return plugins.map((entry) => {
+    const { name, enabled = false, options = {} } = entry ?? {}
+    if (name !== 'web' || typeof enabled !== 'boolean' || !options || typeof options !== 'object' ||
+        Array.isArray(options) || Object.keys(entry).some((key) => !['name', 'enabled', 'options'].includes(key)) ||
+        Object.entries(options).some(([key, value]) => !['receive', 'send'].includes(key) || typeof value !== 'boolean')) {
+      throw new InputError('web 插件需要布尔值 enabled、options.receive 和 options.send。')
+    }
+    return { name, enabled, options: { receive: false, send: false, ...options } }
+  })
+}
+
 export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   let botSource
   if (config.sources !== undefined) {
@@ -126,7 +139,10 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
     if (!url || !(url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')) ||
         url.username || url.password || url.search || url.hash) throw new InputError('更新源需要 HTTPS 地址或本地绝对目录。')
   }
+  const plugins = configurePlugins(config.plugins)
+  if (botSource && plugins.some(({ enabled }) => enabled)) throw new InputError('网页插件仅支持 lark-cli 用户来源。')
   return {
+    plugins,
     ...(botSource && { botSource }),
     update: { enabled: update.enabled ?? false, channel, registry },
     routes: configureRoutes(config, override),

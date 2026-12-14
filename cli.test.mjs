@@ -16,10 +16,10 @@ function cliFixture(context, larkBody = '({ auth: async () => ({ canRefresh: fal
   for (const file of ['cli.mjs', 'bridge.mjs', 'config.mjs', 'doctor.mjs', 'log.mjs', 'orca-history.mjs', 'orca-delivery.mjs',
     'routes.mjs', 'setup.mjs', 'state.mjs', 'watch.mjs', 'subscriptions.mjs', 'subscription-orca.mjs', 'subscription-cli.mjs',
     'message.mjs', 'lark.mjs', 'package.json', 'launcher.mjs', 'runtime.mjs', 'installation.mjs', 'updates.mjs', 'operations.mjs',
-    'daemon.mjs', 'mcp.mjs', 'server.mjs', 'status-reactions.mjs']) {
+    'daemon.mjs', 'mcp.mjs', 'server.mjs', 'status-reactions.mjs', 'channels.mjs']) {
     copyFileSync(new URL(file, import.meta.url), join(directory, file))
   }
-  for (const folder of ['sources', 'wakers']) cpSync(new URL(folder, import.meta.url), join(directory, folder), { recursive: true })
+  for (const folder of ['sources', 'wakers', 'channels']) cpSync(new URL(folder, import.meta.url), join(directory, folder), { recursive: true })
   writeFileSync(join(directory, 'sources/lark-cli/lark.mjs'), `
 export class LarkError extends Error {}
 export const isOpenId = () => false
@@ -52,7 +52,7 @@ test('legacy config resolves to default and accepts the same webhook hosts', (co
   for (const hostname of ['hooks.orca.dev', 'connector.orca.dev', 'connector.onorca.dev']) {
     const result = status({ webhookUrl: webhookAddress(hostname) })
     assert.equal(result.status, 0, hostname)
-    assert.match(result.stdout, /^路由 default 已配置，类型 mentioned, direct_message, overflow, chat_update, thread_update, login_expired，群 不限/m)
+    assert.match(result.stdout, /^路由 default 已配置，类型 mentioned, direct_message, overflow, chat_update, thread_update, login_expired, channel_degraded, channel_login_expired，群 不限/m)
     assert.match(result.stdout, /监听群聊 0 个\r?\n跟踪话题 0 个\r?\n最近 chat_update 尚无记录\r?\n最近 thread_update 尚无记录/)
     assert.doesNotMatch(result.stdout + result.stderr, /https?:|fixture_key/)
   }
