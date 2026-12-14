@@ -36,6 +36,13 @@ const MATCH_FIELDS = `{
   })
 }`
 
+const REACTION_FIELDS = '{reaction_id, emoji_type: (.emoji_type // .reaction_type.emoji_type), operator_type: .operator.operator_type, operator_id: .operator.operator_id}'
+const REACTION_PAGES = 20
+const readReaction = (item) => ({
+  id: typeof item?.reaction_id === 'string' ? item.reaction_id : null, emojiType: item?.emoji_type,
+  operatorType: item?.operator_type, operatorId: item?.operator_id
+})
+
 export const SEARCH_TYPES = ['mentioned', 'direct_message']
 export const REQUIRED_SCOPES = [
   'search:message', 'im:message:readonly', 'im:message.group_msg:get_as_user', 'im:message.p2p_msg:get_as_user'
@@ -203,8 +210,8 @@ function readItems(reply, identity = 'user') {
   return reply.data.items
 }
 
-function readPage(reply, pageToken) {
-  const items = readItems(reply)
+function readPage(reply, pageToken, identity = 'user') {
+  const items = readItems(reply, identity)
   const { has_more: hasMore, page_token: nextPage } = reply.data
   if (typeof hasMore !== 'boolean' ||
       (hasMore && (typeof nextPage !== 'string' || !nextPage || nextPage === pageToken))) {
@@ -289,7 +296,7 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       })
       return readItems(reply, identity)
     },
-    // The only write the hub makes to Feishu: an emoji reaction on a message the bot received.
+    // The hub only writes emoji reactions to Feishu: the receipt reaction and the bot's own status reactions.
     async addReaction(messageId, emojiType, requestSignal) {
       if (!isMessageId(messageId)) throw new LarkError('飞书消息编号无效。', 'invalid')
       const reply = await command('message.react', [
@@ -300,6 +307,89 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       if (reply.ok !== true || reply.identity !== identity || reply.data?.emoji_type !== emojiType) {
         throw new LarkError('飞书未确认表情已添加。', 'invalid')
       }
+    },
+    // Reactions of one type on one message, with the operator so callers can pick their own.
+    async listReactions(messageId, emojiType, requestSignal) {
+      if (!isMessageId(messageId)) throw new LarkError('飞书消息编号无效。', 'invalid')
+      const reactions = []
+      let pageToken
+      for (let page = 0; page < REACTION_PAGES; page += 1) {
+        const reply = await command('reaction.list', [
+          'im', 'reactions', 'list', '--as', identity, '--params', JSON.stringify({
+            message_id: messageId, reaction_type: emojiType, page_size: 50, ...(pageToken && { page_token: pageToken }) }),
+          '--jq', `{ok, identity, data: (.data | {has_more, page_token, items: (if (.items | type) == "array" then [.items[] | ${REACTION_FIELDS}] else [] end)})}`
+        ], requestSignal)
+        const { items, nextPage } = readPage(reply, pageToken, identity)
+        reactions.push(...items.map(readReaction))
+        pageToken = nextPage
+        if (!pageToken) return reactions
+      }
+      throw new LarkError('这条消息上的表情过多，未能读完。', 'invalid')
+    },
+    // First page of reactions of one type on up to 20 messages of one conversation.
+    async queryReactions(ids, emojiType, requestSignal) {
+      if (!ids.length || ids.length > 20 || !ids.every(isMessageId) || new Set(ids).size !== ids.length) {
+        throw new LarkError('飞书消息编号无效。', 'invalid')
+      }
+      const reply = await command('reaction.batch', [
+        'im', 'reactions', 'batch_query', '--as', identity, '--data', JSON.stringify({
+          queries: ids.map((message_id) => ({ message_id })), reaction_type: emojiType, page_size_per_message: 10 }),
+        '--jq', `{ok, identity, data: {
+          failed: [(.data.fail_msg_reaction_details // [])[] | {message_id, fail_reason}],
+          items: [(.data.success_msg_reaction_details // [])[] | {message_id, has_more,
+            reactions: [(.message_reaction_items // [])[] | ${REACTION_FIELDS}]}]
+        }}`
+      ], requestSignal)
+      const { items, failed } = reply.data ?? {}
+      if (reply.ok !== true || reply.identity !== identity || !Array.isArray(items) || !Array.isArray(failed)) {
+        throw new LarkError('飞书未返回完整的表情列表。', 'invalid')
+      }
+      return {
+        items: items.filter(({ message_id: id }) => ids.includes(id))
+          .map(({ message_id: id, has_more: more, reactions }) => ({ id, hasMore: more === true, reactions: (reactions ?? []).map(readReaction) })),
+        failed: failed.filter(({ message_id: id }) => ids.includes(id)).map(({ message_id: id, fail_reason: reason }) => ({ id, reason }))
+      }
+    },
+    async deleteReaction(messageId, reactionId, requestSignal) {
+      if (!isMessageId(messageId)) throw new LarkError('飞书消息编号无效。', 'invalid')
+      if (typeof reactionId !== 'string' || !/^[\x21-\x7e]{1,512}$/.test(reactionId)) throw new LarkError('飞书表情编号无效。', 'invalid')
+      const reply = await command('reaction.delete', [
+        'im', 'reactions', 'delete', '--as', identity, '--params', JSON.stringify({ message_id: messageId, reaction_id: reactionId }),
+        '--jq', '{ok, identity}'
+      ], requestSignal)
+      if (reply.ok !== true || reply.identity !== identity) throw new LarkError('飞书未确认表情已撤下。', 'invalid')
+    },
+    // Thread and reply-chain IDs of one message, read under this identity.
+    async messageTopic(messageId, requestSignal) {
+      if (!isMessageId(messageId)) throw new LarkError('飞书消息编号无效。', 'invalid')
+      const reply = await command('message.topic', [
+        'api', 'GET', `${MESSAGES_PATH}/mget`, '--as', identity, '--params', JSON.stringify({ message_ids: [messageId] }),
+        '--jq', '{ok, identity, data: {items: [(.data.items // [])[] | {message_id, thread_id, root_id}]}}'
+      ], requestSignal)
+      const message = readItems(reply, identity).find(({ message_id: id }) => id === messageId)
+      if (!message) throw new LarkError('飞书没有返回这条消息。', 'invalid')
+      return { threadId: isThreadId(message.thread_id) ? message.thread_id : null,
+        rootId: isMessageId(message.root_id) ? message.root_id : null }
+    },
+    // IDs of every message in a thread, oldest first, up to `limit` messages.
+    async threadMessageIds(threadId, limit, requestSignal) {
+      if (!isThreadId(threadId)) throw new LarkError('飞书话题编号无效。', 'invalid')
+      const ids = []
+      let pageToken
+      while (ids.length < limit) {
+        const reply = await command('thread.messages', [
+          'api', 'GET', MESSAGES_PATH, '--as', identity, '--params', JSON.stringify({
+            container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeAsc', page_size: '50',
+            ...(pageToken && { page_token: pageToken }) }),
+          '--jq', '{ok, identity, data: (.data | {has_more, page_token, items: (if (.items | type) == "array" then [.items[].message_id] else null end)})}'
+        ], requestSignal)
+        const { items, nextPage } = readPage(reply, pageToken, identity)
+        if (!items.every(isMessageId)) throw new LarkError('飞书返回无效的消息编号。', 'invalid')
+        ids.push(...items)
+        pageToken = nextPage
+        if (!pageToken) return { ids: [...new Set(ids)].slice(0, limit), complete: ids.length <= limit }
+      }
+      return { ids: [...new Set(ids)].slice(0, limit), complete: false }
     },
     async readDeliveryMessages(ids, requestSignal) {
       const reply = await command('message.delivery_read', [
