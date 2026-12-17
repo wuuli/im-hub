@@ -27,7 +27,7 @@ const notice = (fields = {}) => ({
 })
 
 function fixture(context) {
-  const root = mkdtempSync(join(tmpdir(), 'im-hub-doc-comments-'))
+  const root = mkdtempSync(join(tmpdir(), 'message-hub-doc-comments-'))
   context.after(() => rmSync(root, { recursive: true, force: true }))
   return root
 }

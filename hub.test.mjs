@@ -87,7 +87,7 @@ test('MCP and CLI reconcile one failed message and retain the first decision and
   assert.equal((await callTool('reconcile', { ...args, closed: '其他理由' }, options)).isError, true)
   assert.equal(state.verificationCounts('default', Date.now()).resendFailed, 1)
   const cli = spawnSync(process.execPath, [join(packageRoot, 'cli.mjs'), 'reconcile', 'om_second', '--route', 'default',
-    '--verified', '去重日志时间 15:06:18'], { env: { ...process.env, IM_HUB_HOME: root }, encoding: 'utf8', timeout: 5000 })
+    '--verified', '去重日志时间 15:06:18'], { env: { ...process.env, MESSAGE_HUB_HOME: root }, encoding: 'utf8', timeout: 5000 })
   assert.equal(cli.status, 0)
   const counts = state.verificationCounts('default', Date.now())
   assert.equal(counts.resendFailed, 0)
@@ -178,7 +178,7 @@ test('offline releases activate, defer during delivery, and preserve data and ro
     assert.ok(existsSync(join(releaseRoot(root, record.active), 'server.mjs')))
     const response = probeMcp(root)
     assert.equal(response.result.serverInfo.version, target)
-    assert.equal(response.result.serverInfo.name, 'im-hub')
+    assert.equal(response.result.serverInfo.name, 'message-hub')
     assert.equal(updateRecord(root).alarm, null)
   })
   await t.test('failed self-check keeps previous release usable and reports reason until acknowledged', async () => {
@@ -219,7 +219,7 @@ test('beta accepts a registry with only the latest tag', async (t) => {
   const root = temp(t)
   const version = '0.2.0'
   const server = createServer((request, response) => {
-    if (request.url === '/-/package/@wuuli%2fim-hub/dist-tags') {
+    if (request.url === '/-/package/@wuuli%2fmessage-hub/dist-tags') {
       response.setHeader('Content-Type', 'application/json')
       response.end(JSON.stringify({ next: '99.0.0-alpha.1', latest: version }))
     } else {
@@ -236,31 +236,75 @@ test('beta accepts a registry with only the latest tag', async (t) => {
 
 function probeMcp(root) {
   const request = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }
-  const result = spawnSync(process.execPath, [join(packageRoot, 'mcp.mjs')], { env: { ...process.env, IM_HUB_HOME: root },
+  const result = spawnSync(process.execPath, [join(packageRoot, 'mcp.mjs')], { env: { ...process.env, MESSAGE_HUB_HOME: root },
     input: JSON.stringify(request) + '\n', timeout: 10_000, encoding: 'utf8' })
   assert.equal(result.status, 0)
   return JSON.parse(result.stdout)
 }
 
-test('IM Hub prefers its new home and accepts the legacy override', (t) => {
+test('Message Hub prefers its own home and variable, and keeps legacy ones working', (t) => {
   const root = temp(t)
-  const keys = ['IM_HUB_HOME', 'FEISHU_BRIDGE_HOME', process.platform === 'win32' ? 'LOCALAPPDATA' : 'XDG_DATA_HOME']
+  const keys = ['MESSAGE_HUB_HOME', 'IM_HUB_HOME', 'FEISHU_BRIDGE_HOME', process.platform === 'win32' ? 'LOCALAPPDATA' : 'XDG_DATA_HOME']
   const original = keys.map((key) => process.env[key])
   try {
-    delete process.env.IM_HUB_HOME
-    delete process.env.FEISHU_BRIDGE_HOME
-    process.env[keys[2]] = root
-    assert.equal(dataRoot(), join(root, 'im-hub'))
-    process.env.FEISHU_BRIDGE_HOME = join(root, 'legacy')
+    for (const key of keys.slice(0, 3)) delete process.env[key]
+    process.env[keys[3]] = root
+    assert.equal(dataRoot(), join(root, 'message-hub'))
+    mkdirSync(join(root, 'im-hub'))
+    assert.equal(dataRoot(), join(root, 'im-hub'), 'an existing legacy home stays in use')
+    mkdirSync(join(root, 'message-hub'))
+    assert.equal(dataRoot(), join(root, 'message-hub'))
+    process.env.FEISHU_BRIDGE_HOME = join(root, 'oldest')
+    assert.equal(dataRoot(), join(root, 'oldest'))
+    process.env.IM_HUB_HOME = join(root, 'legacy')
     assert.equal(dataRoot(), join(root, 'legacy'))
-    process.env.IM_HUB_HOME = join(root, 'current')
+    process.env.MESSAGE_HUB_HOME = join(root, 'current')
     assert.equal(dataRoot(), join(root, 'current'))
+    process.env.MESSAGE_HUB_HOME = 'relative'
+    assert.throws(() => dataRoot(), /绝对路径/)
   } finally {
     keys.forEach((key, index) => {
       if (original[index] === undefined) delete process.env[key]
       else process.env[key] = original[index]
     })
   }
+})
+
+test('an instance configured only with IM_HUB_HOME keeps using its data', (t) => {
+  const root = temp(t)
+  const state = openState(join(root, '.bridge'), true)
+  try { state.set('cursor', 7) } finally { state.close() }
+  const check = () => {
+    const env = { ...process.env, IM_HUB_HOME: root }
+    delete env.MESSAGE_HUB_HOME
+    delete env.FEISHU_BRIDGE_HOME
+    return spawnSync(process.execPath, [join(packageRoot, 'self-check.mjs')], { env, encoding: 'utf8', timeout: 15_000 })
+  }
+  writeFileSync(join(root, 'config.local.json'), '{')
+  assert.equal(check().status, 1, 'the legacy variable must select this data directory')
+  writeFileSync(join(root, 'config.local.json'), '{}')
+  const result = check()
+  assert.equal(result.status, 0)
+  assert.equal(JSON.parse(result.stdout).version, manifest.version)
+  const saved = openState(join(root, '.bridge'))
+  try { assert.equal(saved.get('cursor'), 7) } finally { saved.close() }
+})
+
+test('launcher still loads a release slot installed under the legacy package name', (t) => {
+  const root = temp(t)
+  const slot = '00000000-0000-4000-8000-0000000000aa'
+  const legacy = join(root, 'releases', slot, 'node_modules', '@wuuli', 'im-hub')
+  mkdirSync(legacy, { recursive: true })
+  writeFileSync(join(legacy, 'server.mjs'), 'export async function serve() { console.log("legacy-slot") }\n')
+  writeFileSync(join(root, 'installation.json'), JSON.stringify({ active: slot }))
+  assert.equal(releaseRoot(root, slot), legacy)
+  const env = { ...process.env, MESSAGE_HUB_HOME: root }
+  const result = spawnSync(process.execPath, [join(packageRoot, 'mcp.mjs')], { env, encoding: 'utf8', timeout: 10_000 })
+  assert.equal(result.status, 0)
+  assert.equal(result.stdout.trim(), 'legacy-slot')
+  const current = join(root, 'releases', slot, 'node_modules', ...manifest.name.split('/'))
+  mkdirSync(current, { recursive: true })
+  assert.equal(releaseRoot(root, slot), current, 'a slot holding the current package uses it')
 })
 
 test('migration moves config and SQLite with lock, conflict and repeat protection', (t) => {
@@ -299,7 +343,7 @@ test('daemon reloads the active release and polls again using the same data', { 
   const settings = { enabled: true, registry: root }
   const webhookUrl = ['https:', '', 'hooks.orca.dev', 'hooks', 'wh_fixture', 'redacted'].join('/')
   writeFileSync(join(root, 'config.local.json'), JSON.stringify({ webhookUrl, larkCliEntry: entry, intervalSeconds: 5, update: settings }))
-  const env = { ...process.env, IM_HUB_HOME: root }
+  const env = { ...process.env, MESSAGE_HUB_HOME: root }
   delete env.ORCA_WEBHOOK_URL
   const child = spawn(process.execPath, [join(packageRoot, 'daemon.mjs'), '--scheduled'], { env, stdio: 'ignore', windowsHide: true })
   const closed = once(child, 'close')

@@ -267,7 +267,7 @@ export function createChecker({
       if (!history?.received.has(message_id)) continue
       const createdAt = history.runTimes?.get(message_id)
       const note = createdAt ? `Orca Webhook 运行建档于 ${isoTime(createdAt)}` : 'Orca Webhook 运行记录包含该消息。'
-      state.resolveFailure(name, message_id, 'verified', 'im-hub', note, now(), true)
+      state.resolveFailure(name, message_id, 'verified', 'message-hub', note, now(), true)
     }
     for (const id of new Set(late.map((row) => row.id))) state.deferLateCheck(id, now() + VERIFY_DELAY_MS)
     const replays = []

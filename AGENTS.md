@@ -1,8 +1,8 @@
-# IM Hub 配置手册
+# Message Hub 配置手册
 
 在运行本 bot、`lark-cli` 和小桥的同一台机器、同一个系统用户下执行。从当前进度继续，交互步骤完成后再往下走。
 
-`@wuuli/im-hub` 的三个入口是 `im-hub`、`im-hub-mcp`、`im-hub-daemon`。下面示例的 `node cli.mjs` 可以替换为 `im-hub`。已有仓库实例先按 README「数据与旧仓库迁移」停服务并迁移；包内外入口使用相同的固定数据目录。上线切换、发布和生产任务操作遵循本次委托的授权范围。
+`@wuuli/message-hub` 的三个入口是 `message-hub`、`message-hub-mcp`、`message-hub-daemon`，过渡期仍保留 `im-hub` 等旧命令。下面示例的 `node cli.mjs` 可以替换为 `message-hub`。已有仓库实例先按 README「数据与旧仓库迁移」停服务并迁移；已装 `@wuuli/im-hub` 的实例按 README「从 `@wuuli/im-hub` 换到新包」更换启动器；包内外入口使用相同的固定数据目录。上线切换、发布和生产任务操作遵循本次委托的授权范围。
 
 1. **检查环境。** 运行 `node -v`，启用 Node.js 22.13.0 或更高的 22.x 版本。用 `npm root -g` 定位全局 CLI 的 `@larksuite/cli/scripts/run.js`。找不到就运行 `npm i -g @larksuite/cli`，再确认 `node <JS入口> --version` 成功。以下飞书命令一律使用 `node <JS入口>`，Windows 同样直调 JS。若已配置非默认入口或 profile，沿用它们，`--profile <名称>` 放在飞书子命令前。
 2. **获取仓库并诊断。** 进入已安装包目录或维护者指定的源码检出，运行 `node cli.mjs doctor` 或 `node cli.mjs doctor --json`，按检查项继续。首次配置时，配置文件、Webhook、后台任务和轮询记录会随下列步骤补齐。

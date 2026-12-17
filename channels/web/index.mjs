@@ -37,7 +37,7 @@ const messages = {
   mapping: '群绑定失败，请检查群名、最新消息位置及发送时间，确保只有一个匹配。',
   identity: '网页账号发生变化，通道已熔断。请核实账号。',
   rate: '网页服务触发限速，通道已熔断。',
-  breaker: '网页通道已熔断，请本人核查后执行 im-hub web reset。',
+  breaker: '网页通道已熔断，请本人核查后执行 message-hub web reset。',
   expired: '登录二维码已过期。',
   cancelled: '已取消登录。',
   storage: '请检查当前 Windows 用户和 DPAPI 凭据存储。',
@@ -124,7 +124,7 @@ export async function doctor(options) {
     credentials = secrets.read()
     const age = credentials && Math.max(0, Math.floor((now() - credentials.savedAt) / 86_400_000))
     checks.push({ id: 'web_credentials', item: '网页凭据', ok: Boolean(credentials),
-      next: credentials ? `当前用户 DPAPI 可读取，已保存 ${age} 天。` : '请本人执行 im-hub web login。' })
+      next: credentials ? `当前用户 DPAPI 可读取，已保存 ${age} 天。` : '请本人执行 message-hub web login。' })
   } catch {
     checks.push({ id: 'web_credentials', item: '网页凭据', ok: false, next: messages.storage })
   }

@@ -1,14 +1,14 @@
 {
-  "name": "@wuuli/im-hub",
+  "name": "@wuuli/message-hub",
   "version": "0.1.4-alpha.0",
-  "description": "IM Hub: local read-only Feishu message hub with CLI, daemon and stdio MCP",
+  "description": "Message Hub: local read-only Feishu message hub with CLI, daemon and stdio MCP",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/wuuli/im-hub.git"
+    "url": "git+https://github.com/wuuli/message-hub.git"
   },
-  "homepage": "https://github.com/wuuli/im-hub#readme",
+  "homepage": "https://github.com/wuuli/message-hub#readme",
   "bugs": {
-    "url": "https://github.com/wuuli/im-hub/issues"
+    "url": "https://github.com/wuuli/message-hub/issues"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org",
@@ -16,6 +16,9 @@
   },
   "type": "module",
   "bin": {
+    "message-hub": "cli.mjs",
+    "message-hub-mcp": "mcp.mjs",
+    "message-hub-daemon": "daemon.mjs",
     "im-hub": "cli.mjs",
     "im-hub-mcp": "mcp.mjs",
     "im-hub-daemon": "daemon.mjs"

@@ -1,6 +1,6 @@
 // Source: https://github.com/deadwood1998/lark-twin/tree/17762c927597a4108df39f3565c4861a361d4652/larkx/protocol/proto
 // Pinned commit: 17762c927597a4108df39f3565c4861a361d4652
-// Upstream has no license file. Included by decision of the IM Hub repository owner.
+// Upstream has no license file. Included by decision of the IM Hub repository owner (renamed Message Hub).
 // Wire fields used by IM Hub from the pinned lark_all.proto descriptor (lark_all_pb2.py).
 // Includes fields omitted by the compact proto.proto. No executable code.
 {

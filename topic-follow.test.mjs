@@ -26,7 +26,7 @@ function line({ id, thread, root, at = false, sender = 'ou_alice', senderType = 
 }
 
 function tempState(t) {
-  const root = mkdtempSync(join(tmpdir(), 'im-hub-follow-'))
+  const root = mkdtempSync(join(tmpdir(), 'message-hub-follow-'))
   const state = openState(root, true)
   t.after(() => {
     state.close()
@@ -65,7 +65,7 @@ test('a topic reply is a non-mention group message from a person, inside a threa
 })
 
 test('followed topics survive a restart and lapse after a month without activity', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'im-hub-follow-'))
+  const root = mkdtempSync(join(tmpdir(), 'message-hub-follow-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const state = openState(root, true)
   state.followTopics(['omt_a', 'om_root', 'om_root'], 1000)

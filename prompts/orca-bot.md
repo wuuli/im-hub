@@ -2,7 +2,7 @@
 
 若 `type` 为 `login_expired`，请在 Orca 提醒 当前用户，小桥从 `time` 起检测到飞书登录失效，需要在原 `lark-cli` 用户 profile 上重新登录。处理完提醒即结束本次运行。
 
-若 `type` 为 `channel_degraded` 或 `channel_login_expired`，在 Orca 提醒当前用户网页通道已降级或登录失效，附上 `time` 和原因类别 `reason`，请本人检查 `im-hub doctor`。处理完提醒即结束本次运行。
+若 `type` 为 `channel_degraded` 或 `channel_login_expired`，在 Orca 提醒当前用户网页通道已降级或登录失效，附上 `time` 和原因类别 `reason`，请本人检查 `message-hub doctor`。处理完提醒即结束本次运行。
 
 若 `type` 为 `send_receipt`，这是已发送消息的抄送。向本人报告 `chat_id`、`send_id`、正文长度 `chars` 和提及机器人数量 `bot_count`。有 `message_id` 时可只读获取摘要。处理完抄送即结束本次运行。
 

@@ -1,9 +1,18 @@
 param(
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$TaskName = 'FeishuAtMeBridge',
-    [string]$DataDirectory = $(if ($env:IM_HUB_HOME) { $env:IM_HUB_HOME } elseif ($env:FEISHU_BRIDGE_HOME) { $env:FEISHU_BRIDGE_HOME } else { Join-Path $env:LOCALAPPDATA 'im-hub' }),
+    [string]$DataDirectory,
     [string]$NodePath
 )
 $ErrorActionPreference = 'Stop'
+
+if (!$DataDirectory) {
+    $DataDirectory = @($env:MESSAGE_HUB_HOME, $env:IM_HUB_HOME, $env:FEISHU_BRIDGE_HOME) | Where-Object { $_ } | Select-Object -First 1
+}
+if (!$DataDirectory) {
+    $DataDirectory = Join-Path $env:LOCALAPPDATA 'message-hub'
+    $legacy = Join-Path $env:LOCALAPPDATA 'im-hub'
+    if (!(Test-Path -LiteralPath $DataDirectory) -and (Test-Path -LiteralPath $legacy)) { $DataDirectory = $legacy }
+}
 
 $taskPath = '\'
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
@@ -46,7 +55,7 @@ $orca = Get-Command orca.exe -CommandType Application -ErrorAction SilentlyConti
 & $NodePath --disable-warning=ExperimentalWarning (Join-Path $PSScriptRoot 'configure-orca-entry.mjs') $DataDirectory $orca.Source
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the local Orca CLI path.' }
 Register-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Action $action -Trigger @($logon, $watchdog) `
-    -Principal $principal -Settings $settings -Description 'IM Hub read-only message service.' `
+    -Principal $principal -Settings $settings -Description 'Message Hub read-only message service.' `
     -Force | Out-Null
 $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
 if ($task.State -ne 'Running') {

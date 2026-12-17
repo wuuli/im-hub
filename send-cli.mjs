@@ -75,7 +75,7 @@ const dialog = `
   $ErrorActionPreference = 'Stop'
   Add-Type -AssemblyName System.Windows.Forms
   $form = New-Object Windows.Forms.Form
-  $form.Text = 'IM Hub'
+  $form.Text = 'Message Hub'
   $form.Width = 660
   $form.Height = 540
   $form.StartPosition = 'CenterScreen'

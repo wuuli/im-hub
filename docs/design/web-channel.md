@@ -4,7 +4,7 @@
 
 ## 决定
 
-- 网页插件随公开 npm 包发布，默认关闭。Windows 用 DPAPI 加密凭据，预留钥匙串接口。熔断后只有本人执行 `im-hub web reset` 才能恢复。
+- 网页插件随公开 npm 包发布，默认关闭。Windows 用 DPAPI 加密凭据，预留钥匙串接口。熔断后只有本人执行 `message-hub web reset` 才能恢复。
 - 网页长连接只提前唤醒官方轮询。轮询负责生成事件、去重和补收。
 - 首个用例通过 `web` 传输以本人身份回复两个话题，每条只 @ 一个机器人。官方客户端只读，不申请 `im:message.send_as_user`。`official` 发送留作后续选项。
 - 发送默认逐条由本人确认。本人可在配置中按 bot、群和动作授权多个 bot 直接发送。审计原文保留 90 天，之后仅保留正文哈希。
@@ -42,7 +42,7 @@ lark-twin 的协议层 `larkx/protocol/` 来自 LarkAgentX。两边的生成 sch
 | 已读 | 按 ID 或 position 拉消息、拉 feed、按 sid 补拉，都不会改变已读状态。发消息会把本人在该会话的已读位置推到最新。回复会让被回复的那条对发送人显示已读。加表情会把别人的消息标为已读。主动上报已读默认关闭。 |
 | 频控 | 发送限 10 分钟 20 条，按审计记录计数。长连接断开后 10 秒重连，10 分钟内断 3 次就告警。 |
 
-**最大的接入障碍是 ID 体系不同。** 网页协议的会话、消息和用户都用内部数字 ID，和开放平台的 `oc_`、`om_`、`ou_` 不通，两个仓库也都没有做映射。IM Hub 的路由、去重、订阅和下游读正文都依赖开放平台 ID，所以凡是要把网页侧和官方侧对上的地方，都要单独设计映射和校验（见下文「ID 映射」）。
+**最大的接入障碍是 ID 体系不同。** 网页协议的会话、消息和用户都用内部数字 ID，和开放平台的 `oc_`、`om_`、`ou_` 不通，两个仓库也都没有做映射。Message Hub 的路由、去重、订阅和下游读正文都依赖开放平台 ID，所以凡是要把网页侧和官方侧对上的地方，都要单独设计映射和校验（见下文「ID 映射」）。
 
 ## 设计
 
@@ -98,18 +98,18 @@ lark-twin 的协议层 `larkx/protocol/` 来自 LarkAgentX。两边的生成 sch
 
 不做「网页原生事件」。也就是说，官方接口读不到的会话里的消息，不会由网页侧直接生成事件，因为下游无法用 `om_` 编号读取这类消息，会破坏现有的读取模型。
 
-### 发：`im-hub send`
+### 发：`message-hub send`
 
 #### 命令与接口
 
 ```
-im-hub send --reply-to <om_父消息> [--in-thread] [--mention-bot <ou_编号或机器人名>]... [--mention-user <成员编号>]...
+message-hub send --reply-to <om_父消息> [--in-thread] [--mention-bot <ou_编号或机器人名>]... [--mention-user <成员编号>]...
             [--text <正文> | --text-file -] [--transport web] --request-key <调用方唯一键>
-im-hub send --chat <oc_编号> [--mention-bot ...] [--mention-user ...] [--text ... | --text-file -] --request-key <...>
-im-hub send confirm <发送编号>
-im-hub send recall <发送编号>
-im-hub sends [--limit N]
-im-hub sends show <发送编号>
+message-hub send --chat <oc_编号> [--mention-bot ...] [--mention-user ...] [--text ... | --text-file -] --request-key <...>
+message-hub send confirm <发送编号>
+message-hub send recall <发送编号>
+message-hub sends [--limit N]
+message-hub sends show <发送编号>
 ```
 
 - **在某条消息的话题里回复**：`--reply-to` 填父消息的 `om_` 编号，`--in-thread` 表示回进话题。话题群里的回复必然在话题内：web 传输按协议不带该标记。
@@ -171,7 +171,7 @@ im-hub sends show <发送编号>
 
 调用须提供 `--reply-to` 和 `--in-thread`。闸门验证父消息所属群以及已有话题编号，实时核对该群的机器人名单，并以解析出的编号匹配 `onlyMentionBot`。缺少提及、多个提及、其他机器人、附加文字和新话题均拒绝。同一 bot 在同一群的多条规则共同遵守这些限制。
 
-新增 bot、群或动作须由账号本人批准。IM Hub 以本人身份发送时跳过「拉机器人入群」检查。群成员核对用于确认被提及对象的身份。
+新增 bot、群或动作须由账号本人批准。Message Hub 以本人身份发送时跳过「拉机器人入群」检查。群成员核对用于确认被提及对象的身份。
 
 #### 留痕
 
@@ -196,7 +196,7 @@ im-hub sends show <发送编号>
 
 ### ID 映射（web 传输和会话绑定要用）
 
-- **会话绑定**：执行 `im-hub web bind <oc_编号或群链接>`。
+- **会话绑定**：执行 `message-hub web bind <oc_编号或群链接>`。
   1. 用 lark-cli 读出群名和最新一条消息的 `message_position`、`create_time`。
   2. 用网页搜索按群名找候选群，拿到内部 ID。
   3. 对每个候选群，按同一个 position 拉一条消息，比对发送时间（精确到毫秒）。
@@ -225,8 +225,8 @@ im-hub sends show <发送编号>
   - 现有的 `appendUnexpectedError` 增加脱敏规则：`session=`、`ticket=`、`access_key=`、`swp_csrf_token`、`passport_web_did`。
   - 测试里给假服务端植入标记凭据，然后检查日志、标准输出和标准错误里都找不到它们。
 - **登录与退出**：
-  - `im-hub web login` 只能在交互终端由本人执行。它在终端显示二维码，扫码成功并探测通过后才加密保存，输出里只有「已登录」。
-  - `im-hub web logout` 删除本地密文，并提示本人去飞书的设备管理里移除这台网页端设备。
+  - `message-hub web login` 只能在交互终端由本人执行。它在终端显示二维码，扫码成功并探测通过后才加密保存，输出里只有「已登录」。
+  - `message-hub web logout` 删除本地密文，并提示本人去飞书的设备管理里移除这台网页端设备。
   - 登录失效时发 `channel_login_expired` 通知，不自动重新登录。
 
 ### 风控
@@ -248,7 +248,7 @@ im-hub sends show <发送编号>
   | 发送 | 两次间隔至少 5 秒；每分钟 2 条，每小时 20 条；每群每小时 10 条 |
   | 重复内容 | 10 分钟内对同一父消息发相同内容直接拒绝 |
 
-- **熔断**：遇到以下任一情况，立即停止全部网页流量，把熔断状态和原因写进状态库，发 `channel_degraded` 通知，等本人执行 `im-hub web reset` 才恢复：
+- **熔断**：遇到以下任一情况，立即停止全部网页流量，把熔断状态和原因写进状态库，发 `channel_degraded` 通知，等本人执行 `message-hub web reset` 才恢复：
   - HTTP 401、403、429。
   - 换不到 ticket。
   - 网关返回的不是 protobuf（例如 HTML 验证页）。
@@ -305,8 +305,8 @@ im-hub sends show <发送编号>
 本人启用 web 插件、发送闸门，绑定群并配置调用方白名单后，bot 可分别提交两次请求。
 
 ```text
-im-hub send --transport web --reply-to <父消息一> --in-thread --mention-bot <机器人> --request-key <唯一键一>
-im-hub send --transport web --reply-to <父消息二> --in-thread --mention-bot <机器人> --request-key <唯一键二>
+message-hub send --transport web --reply-to <父消息一> --in-thread --mention-bot <机器人> --request-key <唯一键一>
+message-hub send --transport web --reply-to <父消息二> --in-thread --mention-bot <机器人> --request-key <唯一键二>
 ```
 
 闸门按父消息解析出的群校验权限和成员身份。插件校验绑定、父消息和机器人映射，构造一个 AT 元素并填入提醒列表。在话题群中填入根消息和父消息编号，省略 `isReplyInThread`。发送前持久化 `cid`，成功后回填开放平台编号并抄送本人。

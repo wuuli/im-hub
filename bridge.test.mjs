@@ -192,7 +192,7 @@ test('late history recovers only matching failed messages after restart without 
   assert.equal(fake.state.verificationCounts('default', initial + HOUR_MS).resendFailed, 1)
   assert.equal(fake.state.resolution('default', 'om_closed').outcome, 'closed')
   assert.match(fake.state.resolution('default', 'om_late').note, /运行建档于/)
-  assert.equal(fake.state.resolution('default', 'om_late').actor, 'im-hub')
+  assert.equal(fake.state.resolution('default', 'om_late').actor, 'message-hub')
   assert.equal(route.posts.length, 2)
 })
 

@@ -116,7 +116,7 @@ export async function serve(signal, input = process.stdin, output = process.stdo
       if (typeof params?.protocolVersion !== 'string') return error(id, -32602, 'Missing protocol version')
       initialized = true
       return send({ id, result: { protocolVersion: protocols.includes(params.protocolVersion) ? params.protocolVersion : protocols[0],
-        serverInfo: { name: 'im-hub', version: manifest.version }, capabilities: { tools: {} } } })
+        serverInfo: { name: 'message-hub', version: manifest.version }, capabilities: { tools: {} } } })
     }
     if (method === 'ping') return send({ id, result: {} })
     if (!initialized) return error(id, -32600, 'Initialize first')
